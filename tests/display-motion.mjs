@@ -34,6 +34,8 @@ function near(actual, expected) {
     assert.ok(Math.abs(actual - expected) < 1e-8, `Expected ${expected}, received ${actual}`);
 }
 
+const declination = 5.5 * Math.PI / 180;
+
 function glyphRange(radius) {
     return radius - Math.max(4, Math.min(8, radius * 0.045)) - 4;
 }
@@ -59,6 +61,8 @@ test('aircraft stays centered; the marked home moves opposite the aircraft, with
         display.selectedHeading = h * 90;
         for (const [i, [label, east, north, position]] of positions.entries()) {
             const [dx, dy] = screenDirections[(i - h + 4) % 4];
+            const gx = dx * Math.cos(declination) + dy * Math.sin(declination);
+            const gy = -dx * Math.sin(declination) + dy * Math.cos(declination);
             display.updatePosition({ latitude: 0, longitude: 0 }, position);
             display.setMotionTrend(null);
             calls.length = 0;
@@ -68,8 +72,8 @@ test('aircraft stays centered; the marked home moves opposite the aircraft, with
             near((labelY - 200) / (display.compassRadius + 12), dy);
             const [houseX, houseY] = homeCenter(calls, display.compassRadius);
             const radius = Math.hypot(houseX - 200, houseY - 200);
-            near((houseX - 200) / radius, -dx);
-            near((houseY - 200) / radius, -dy);
+            near((houseX - 200) / radius, -gx);
+            near((houseY - 200) / radius, -gy);
             near(calls.find(([fn]) => fn === 'ellipse')[1], 200);
             display.setMotionTrend({ ...trend(east, north), acceleration: { east, north } });
             calls.length = 0;
@@ -78,11 +82,11 @@ test('aircraft stays centered; the marked home moves opposite the aircraft, with
             assert.equal(calls.filter(([fn]) => fn === 'arc').length, 6); // five fixed rings plus acceleration
             assert.deepEqual(homeCenter(calls, display.compassRadius), [houseX, houseY]);
             const [, ringX, ringY] = calls.filter(([fn]) => fn === 'arc').at(-1);
-            near((ringX - 200) / (glyphRange(display.compassRadius) / 2), dx);
-            near((ringY - 200) / (glyphRange(display.compassRadius) / 2), dy);
+            near((ringX - 200) / (glyphRange(display.compassRadius) / 2), gx);
+            near((ringY - 200) / (glyphRange(display.compassRadius) / 2), gy);
             const [, angle] = calls.find(([fn]) => fn === 'rotate');
-            near(Math.cos(angle), dx);
-            near(Math.sin(angle), dy);
+            near(Math.cos(angle), gx);
+            near(Math.sin(angle), gy);
         }
     }
 });
@@ -95,7 +99,7 @@ test('arrow follows velocity independently of position, increases in length and 
         calls.length = 0;
         display.draw();
         const rotation = calls.findIndex(([fn]) => fn === 'rotate');
-        near(calls[rotation][1], -Math.PI / 2);
+        near(calls[rotation][1], -Math.PI / 2 - declination);
         const path = calls.slice(rotation, calls.findIndex(([fn], i) => i > rotation && fn === 'closePath'));
         return Math.max(...path.filter(([fn]) => fn === 'lineTo').map(([, x]) => x));
     });
@@ -139,8 +143,8 @@ test('acceleration is hollow, linear through 2 m/s², clipped beyond, and visibl
         calls.length = 0;
         display.draw();
         const index = calls.findLastIndex(([fn]) => fn === 'arc');
-        near(calls[index][1], 200 + factor * glyphRange(display.compassRadius));
-        near(calls[index][2], 200);
+        near(calls[index][1], 200 + factor * glyphRange(display.compassRadius) * Math.cos(declination));
+        near(calls[index][2], 200 - factor * glyphRange(display.compassRadius) * Math.sin(declination));
         const ring = calls.slice(index, calls.findIndex(([fn], i) => i > index && fn === 'beginPath'));
         assert.ok(!ring.some(([fn]) => fn === 'fill'));
         assert.ok(ring.some(([fn, color]) => fn === 'stroke' && color === '#f8a5e6'));
@@ -275,19 +279,20 @@ test('drag aligns from the displayed heading across north and holds its preview 
     }));
     try {
         await display.init();
-        display.setInFlightFrame(true, 38, null, 358);
+        display.setInFlightFrame(true, 38, 358);
         mouse('mousedown', 200);
         mouse('mousemove', 180);
         assert.equal(headingElement.textContent, '2°');
-        display.setInFlightFrame(true, 40, null, 0);
+        display.setInFlightFrame(true, 40, 0);
         assert.equal(headingElement.textContent, '2°');
+        near(display.mapHeading, 7.5); // Drag preview at 2°M controls the GPS overlay.
         mouse('mousemove', 160);
         assert.equal(headingElement.textContent, '6°');
         assert.deepEqual(selections, []);
         mouse('mouseup', 160);
         assert.deepEqual(selections, [6]);
         assert.equal(headingElement.textContent, '6°');
-        display.setInFlightFrame(true, 45, null, 11);
+        display.setInFlightFrame(true, 45, 11);
         assert.equal(headingElement.textContent, '11°');
 
         touch('touchstart', 160);
@@ -339,7 +344,7 @@ test('a same-location mark appears immediately, then home moves linearly through
     assert.deepEqual(homeCenter(calls, r), [200, 200]);
 });
 
-test('GPS home switches between the north-up inset and true-heading body compass, including zero and new marks', () => {
+test('GPS home projects true north into the magnetic inset and tracks the aligned compass across north', () => {
     const { display, calls } = createScene();
     const inset = createScene();
     const headingElement = {};
@@ -356,25 +361,26 @@ test('GPS home switches between the north-up inset and true-heading body compass
         assert.equal(display.homeInset.hidden, false);
         assert.equal(homeCenter(calls, display.compassRadius), null);
         const [ix, iy] = homeCenter(inset.calls, 30);
-        near(ix, 32);
-        assert.ok(iy < 32);
+        const insetDistance = Math.hypot(ix - 32, iy - 32);
+        near((ix - 32) / insetDistance, -Math.sin(declination));
+        near((iy - 32) / insetDistance, -Math.cos(declination));
         assert.equal(headingElement.textContent, '—');
-        for (const [heading, dx, dy] of [[0, 0, -1], [90, -1, 0], [270, 1, 0]]) {
+        for (const [heading, dx, dy] of [[0, -Math.sin(declination), -Math.cos(declination)],
+            [354.5, 0, -1], [84.5, -1, 0], [264.5, 1, 0]]) {
             display.setInFlightFrame(true, 180, heading);
             display.setMotionTrend({ ...trend(0, 1), relative: true });
             calls.length = 0;
             display.draw();
             assert.equal(display.homeInset.hidden, true);
-            assert.equal(headingElement.textContent, `${heading}°`);
+            assert.equal(headingElement.textContent, `${Math.round(heading)}°`);
             const [x, y] = homeCenter(calls, display.compassRadius);
             const d = Math.hypot(x - 200, y - 200);
             near((x - 200) / d, dx);
             near((y - 200) / d, dy);
             near(calls.find(([fn]) => fn === 'rotate')[1], Math.PI / 2);
         }
-        // A ground-calibrated velocity stays nose-up; the card can use magnetic
-        // north while the GPS home uses a separately known true heading.
-        display.setInFlightFrame(false, 180, 90, 0);
+        // A ground-calibrated velocity stays nose-up as the GPS home rotates with magnetic HDG.
+        display.setInFlightFrame(false, 180, 0);
         display.setMotionTrend(trend(0, 1));
         calls.length = 0;
         display.draw();
@@ -384,22 +390,22 @@ test('GPS home switches between the north-up inset and true-heading body compass
         assert.ok(ny < 200);
         assert.ok(homeCenter(calls, display.compassRadius)[0] < 200);
         near(calls.find(([fn]) => fn === 'rotate')[1], Math.PI / 2);
-        display.setInFlightFrame(false, 180, null, 0);
+        display.setInFlightFrame(false, 180);
         calls.length = 0;
         display.draw();
         assert.equal(display.homeInset.hidden, false);
         assert.equal(homeCenter(calls, display.compassRadius), null);
-        display.setInFlightFrame(false, null, null, 275);
+        display.setInFlightFrame(false, null, 275);
         calls.length = 0;
         display.draw();
         assert.equal(headingElement.textContent, '275°');
-        assert.equal(display.homeInset.hidden, false);
-        assert.equal(homeCenter(calls, display.compassRadius), null);
+        assert.equal(display.homeInset.hidden, true);
+        assert.ok(homeCenter(calls, display.compassRadius));
         // A temporary ground-session attitude outage keeps the aircraft frame active.
         display.setSelectedHeading(217);
-        display.setInFlightFrame(false, 180, 90, 75, true);
+        display.setInFlightFrame(false, 180, 75, true);
         display.setMotionTrend(trend(0, 1));
-        display.setInFlightFrame(false, null, null, null, true);
+        display.setInFlightFrame(false, null, null, true);
         display.setMotionTrend(trend(0, 1));
         calls.length = 0;
         display.draw();

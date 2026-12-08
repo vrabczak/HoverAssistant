@@ -3,6 +3,7 @@
  */
 import { CompassController } from './CompassController.js';
 import { toLocalMeters } from './LocalPosition.js';
+import { magneticBearing, magneticToTrue, normalizeHeading } from './MagneticHeading.js';
 
 const CARDINALS = [
     ['N', 0, 1], ['E', 1, 0], ['S', 0, -1], ['W', -1, 0]
@@ -75,10 +76,10 @@ function drawAircraft(ctx, cx, cy, radius, light, rotorOnly = false) {
     ctx.fill();
 }
 
-// North-up inset. GPS supplies the direction to the marked point even when
+// Magnetic north-up inset. GPS supplies the direction to the marked point even when
 // the phone cannot supply a geographic heading for the main nose-up compass.
-export function drawHomeReference(ctx, cx, cy, radius, current, mark, heading = 0, { light = false } = {}) {
-    drawHome(ctx, cx, cy, radius, current, mark, heading, light);
+export function drawHomeReference(ctx, cx, cy, radius, current, mark, magneticHeading = 0, { light = false } = {}) {
+    drawHome(ctx, cx, cy, radius, current, mark, magneticToTrue(magneticHeading), light);
     drawAircraft(ctx, cx, cy, radius, light, true);
 }
 
@@ -92,7 +93,6 @@ export class DisplayManager {
         this.inFlightFrame = false;
         this.tracksNose = false;
         this.motionHeading = null;
-        this.trueNoseHeading = null;
         this.indicatedHeading = null;
         this.dragStartHeading = null;
         this.dragHeading = null;
@@ -122,7 +122,7 @@ export class DisplayManager {
         this.pixelsPerMeter = 50; // Scale factor for display
 
         // Heading selection properties
-        this.selectedHeading = 0; // Current selected heading in degrees (0 = North)
+        this.selectedHeading = 0; // Map orientation in degrees magnetic when sensors are off.
         this.compassRadius = 0; // Will be calculated based on canvas size
         this.compassController = null; // Will be initialized after canvas setup
     }
@@ -392,20 +392,18 @@ export class DisplayManager {
     }
 
     get mapHeading() {
-        // A cockpit instrument may indicate magnetic heading. A GPS bearing uses true north.
-        return this.tracksNose || this.indicatedHeading !== null || this.dragHeading !== null ?
-            this.trueNoseHeading : this.selectedHeading;
+        // GPS displacements use geographic east and north. The card reads magnetic.
+        return magneticToTrue(this.cardHeading);
     }
 
-    setInFlightFrame(enabled, heading = null, trueNoseHeading = null, indicatedHeading = trueNoseHeading,
+    setInFlightFrame(enabled, heading = null, magneticHeading = null,
         tracking = enabled || Number.isFinite(heading)) {
         const changed = this.inFlightFrame !== enabled;
         const previousHeading = this.cardHeading;
         this.inFlightFrame = enabled;
         this.tracksNose = tracking;
         this.motionHeading = Number.isFinite(heading) ? heading : null;
-        this.trueNoseHeading = Number.isFinite(trueNoseHeading) ? trueNoseHeading : null;
-        this.indicatedHeading = Number.isFinite(indicatedHeading) ? indicatedHeading : null;
+        this.indicatedHeading = Number.isFinite(magneticHeading) ? magneticHeading : null;
         if (changed || (this.tracksNose && this.motionHeading === null)) {
             this.motionTrend = null;
         }
@@ -414,7 +412,7 @@ export class DisplayManager {
 
     drawMotionTrend(centerX, centerY) {
         const { east, north, speed } = this.motionTrend;
-        const direction = this.toScreenVector(east, north, this.motionHeading ?? this.selectedHeading);
+        const direction = this.toScreenVector(east, north, this.motionHeading ?? this.mapHeading);
         const angle = Math.atan2(direction.y, direction.x);
         const intensity = Math.min(speed / 10, 1);
         // Keep the head readable at hover speeds and scale the shaft up to 10 m/s.
@@ -446,7 +444,7 @@ export class DisplayManager {
 
     drawAcceleration(centerX, centerY) {
         const { east, north } = this.motionTrend.acceleration;
-        const vector = this.toScreenVector(east, north, this.motionHeading ?? this.selectedHeading);
+        const vector = this.toScreenVector(east, north, this.motionHeading ?? this.mapHeading);
         const radius = Math.max(4, Math.min(8, this.compassRadius * 0.045));
         const scale = Math.max(0, this.compassRadius - radius - 4) / Math.max(2, Math.hypot(east, north));
         const ctx = this.ctx;
@@ -499,7 +497,7 @@ export class DisplayManager {
     onHeadingChange(rotationDelta) {
         const base = this.dragHeading ?? this.dragStartHeading;
         if (base === null || !Number.isFinite(rotationDelta)) return;
-        this.dragHeading = (((base + rotationDelta) % 360) + 360) % 360;
+        this.dragHeading = normalizeHeading(base + rotationDelta);
         this.updateHeadingDisplay();
     }
 
@@ -508,7 +506,6 @@ export class DisplayManager {
         this.dragStartHeading = null;
         this.dragHeading = null;
         if (commit && heading !== null) {
-            // Keep the GPS-only map azimuth independent of a magnetic instrument indication.
             this.indicatedHeading = heading;
             this.onManualHeadingChange?.(heading);
         }
@@ -537,7 +534,7 @@ export class DisplayManager {
      * Set selected heading
      */
     setSelectedHeading(heading) {
-        this.selectedHeading = (heading + 360) % 360;
+        this.selectedHeading = normalizeHeading(heading);
         this.updateHeadingDisplay();
     }
 
@@ -659,24 +656,9 @@ export class DisplayManager {
         return R * c;
     }
 
-    /**
-     * Calculate bearing between two GPS coordinates
-     * @param {number} lat1 - First latitude in decimal degrees
-     * @param {number} lon1 - First longitude in decimal degrees
-     * @param {number} lat2 - Second latitude in decimal degrees
-     * @param {number} lon2 - Second longitude in decimal degrees
-     * @returns {number} Bearing in degrees (0-360, where 0 is North)
-     */
+    /** Magnetic bearing from the first GPS position to the second, in degrees. */
     calculateBearing(lat1, lon1, lat2, lon2) {
-        const φ1 = lat1 * Math.PI / 180;
-        const φ2 = lat2 * Math.PI / 180;
-        const Δλ = (lon2 - lon1) * Math.PI / 180;
-
-        const y = Math.sin(Δλ) * Math.cos(φ2);
-        const x = Math.cos(φ1) * Math.sin(φ2) - Math.sin(φ1) * Math.cos(φ2) * Math.cos(Δλ);
-
-        const bearing = Math.atan2(y, x) * 180 / Math.PI;
-        return (bearing + 360) % 360; // Normalize to 0-360 degrees
+        return magneticBearing(lat1, lon1, lat2, lon2);
     }
 
     /**

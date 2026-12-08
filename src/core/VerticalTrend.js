@@ -1,4 +1,5 @@
 import { MotionEstimator } from './MotionEstimator.js';
+import { PILOT_FORWARD_OFFSET_M } from './AircraftGeometry.js';
 
 const PRESSURE_GAP_MS = 1200;
 const WINDOW_MS = 2000;
@@ -6,8 +7,9 @@ const SCALE_HEIGHT_M = 8430; // Local standard-atmosphere approximation for smal
 const MAX_PRESSURE_RATE = 10; // Allow continuous climbs past the ±5 m/s display scale.
 
 export class VerticalTrend {
-    constructor(environment = globalThis) {
+    constructor(environment = globalThis, forwardAt = null) {
         this.environment = environment;
+        this.forwardAt = forwardAt;
         this.inertial = new MotionEstimator();
         this.pressureRun = null;
         this.reset();
@@ -86,23 +88,28 @@ export class VerticalTrend {
         let time = reading?.timestamp;
         if (time > 1e12) time -= clock.timeOrigin;
         if (!Number.isFinite(time) || time > now + 5 || now - time > PRESSURE_GAP_MS) return;
+        const previous = this.pressureSamples.at(-1);
+        if (previous && time <= previous.time) return;
         const value = reading?.val;
+        const forwardUp = this.forwardAt?.(time)?.up;
         if (!Number.isFinite(value) || value < 300 || value > 1100 ||
-            (reading.unit != null && !['hPa', 'mbar'].includes(reading.unit))) {
+            (reading.unit != null && !['hPa', 'mbar'].includes(reading.unit)) ||
+            !Number.isFinite(forwardUp) || Math.abs(forwardUp) > 1 + 1e-10) {
             this.clearPressureTrend();
             return;
         }
-        const previous = this.pressureSamples.at(-1);
+        // The tablet rises when the nose pitches up. Translate its pressure height
+        // to the CG before estimating a slope. 1000 hPa is an arbitrary datum.
+        const height = SCALE_HEIGHT_M * Math.log(1000 / value) - PILOT_FORWARD_OFFSET_M * forwardUp;
         if (previous) {
             const elapsed = (time - previous.time) / 1000;
-            if (elapsed <= 0) return;
-            const change = SCALE_HEIGHT_M * Math.log(previous.value / value);
+            const change = height - previous.height;
             // Discard abrupt cabin pressure steps and start a new local baseline.
             if (elapsed * 1000 > PRESSURE_GAP_MS || Math.abs(change) > 0.35 + MAX_PRESSURE_RATE * elapsed) {
                 this.clearPressureTrend();
             }
         }
-        this.pressureSamples.push({ time, value });
+        this.pressureSamples.push({ time, height });
         while (this.pressureSamples.length && time - this.pressureSamples[0].time > WINDOW_MS) {
             this.pressureSamples.shift();
         }
@@ -111,11 +118,11 @@ export class VerticalTrend {
         const samples = this.pressureSamples;
         if (samples.length < 4 || time - samples[0].time < 1500) return;
         const meanTime = samples.reduce((sum, s) => sum + (s.time - time) / 1000, 0) / samples.length;
-        const meanLog = samples.reduce((sum, s) => sum + Math.log(s.value), 0) / samples.length;
+        const meanHeight = samples.reduce((sum, s) => sum + s.height, 0) / samples.length;
         let variance = 0, covariance = 0, heightVariance = 0;
         for (const sample of samples) {
             const dt = (sample.time - time) / 1000 - meanTime;
-            const dh = -SCALE_HEIGHT_M * (Math.log(sample.value) - meanLog);
+            const dh = sample.height - meanHeight;
             variance += dt * dt;
             covariance += dt * dh;
             heightVariance += dh * dh;
@@ -144,9 +151,9 @@ export class VerticalTrend {
             }
             return;
         }
-        this.pressureReference ??= value;
+        this.pressureReference ??= height;
         this.inertial.updatePosition({
-            timestamp: time, east: SCALE_HEIGHT_M * Math.log(this.pressureReference / value),
+            timestamp: time, east: height - this.pressureReference,
             north: 0, accuracy: Math.max(0.35, 3 * residual)
         });
         const imu = this.inertial.getState(now);

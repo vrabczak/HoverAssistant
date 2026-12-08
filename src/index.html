@@ -63,19 +63,19 @@
                     <div id="motion-status" class="motion-status" role="status">Motion sensors off</div>
                     <div class="coordinates-display">
                         <div class="home-inset" id="home-inset" hidden>
-                            <span class="coord-label">Home · N ↑</span>
-                            <canvas id="home-inset-canvas" width="64" height="64" aria-label="Marked point relative to the aircraft, north up"></canvas>
+                            <span class="coord-label">Home · Mag N ↑</span>
+                            <canvas id="home-inset-canvas" width="64" height="64" aria-label="Marked point relative to the aircraft, magnetic north up"></canvas>
                         </div>
                         <div class="coord-item">
                             <span class="coord-label">Distance:</span>
                             <span id="distance-value" class="coord-value">--</span>
                         </div>
                         <div class="coord-item">
-                            <span class="coord-label">HDG:</span>
+                            <span class="coord-label">HDG (°M)</span>
                             <span id="heading-value" class="coord-value">--</span>
                         </div>
                         <div class="coord-item">
-                            <span class="coord-label">Bearing:</span>
+                            <span class="coord-label">Bearing (°M)</span>
                             <span id="bearing-value" class="coord-value">--</span>
                         </div>
                     </div>
@@ -87,12 +87,11 @@
                     <h2 id="motion-title">Motion setup</h2>
                     <p>Keep the tablet steady on your thigh, screen up, rear camera facing the floor and the top edge pointing towards the nose.</p>
                     <button id="motion-flight" class="primary-button" type="button">Start without calibration</button>
-                    <p>Enter the HDG shown on the aircraft instrument, or drag the compass to match it. The display follows turns from that heading.</p>
-                    <label class="heading-input">Indicated aircraft heading (°)
+                    <p>Enter the magnetic heading shown on the helicopter’s heading indicator, or drag the compass to match it. The app uses a fixed declination of 5.5° east for GPS calculations.</p>
+                    <label class="heading-input">Magnetic heading (°M)
                         <input id="calibration-heading" type="number" inputmode="decimal" min="0" max="360" step="any" required>
                     </label>
-                    <label class="heading-input"><input type="checkbox" id="heading-true"> Instrument shows true heading (°T)</label>
-                    <p class="ground-instructions">True heading places the marked point on the main compass. For ground calibration, remain stationary for four seconds under normal vibration.</p>
+                    <p class="ground-instructions">To mark the center of gravity (CG), set heading, wait for a fresh GPS fix with valid tablet orientation, then press Mark Position. For ground calibration, remain stationary for four seconds under normal vibration.</p>
                     <div class="modal-buttons">
                         <button id="motion-align" class="secondary-button" type="button">Set heading</button>
                         <button class="primary-button" type="submit">Calibrate on ground</button>

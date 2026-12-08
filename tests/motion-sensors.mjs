@@ -33,9 +33,10 @@ function fixture() {
             emit('deviceorientation', time, { alpha, beta, gamma, absolute });
         },
         move(time, x, y, z, rate = 0, polarity = 1) {
+            const [alpha, beta, gamma] = Array.isArray(rate) ? rate : [rate, 0, 0];
             emit('devicemotion', time, {
                 acceleration: { x, y, z },
-                rotationRate: { alpha: rate, beta: 0, gamma: 0 },
+                rotationRate: { alpha, beta, gamma },
                 accelerationIncludingGravity: {
                     x: x + polarity * up[0] * 9.81, y: y + polarity * up[1] * 9.81,
                     z: z + polarity * up[2] * 9.81
@@ -77,10 +78,10 @@ test('flat: selected heading calibrates yaw; subsequent yaw rotates horizontal a
     f.move(10, 0, 2, 3);
     assertAxes(f.samples.at(-1), 2, 0, 3);
     f.attitude(20, 213, 0, 0);
-    f.move(30, 0, 2, 3, 10);
+    f.move(30, 0, 2, 3);
     assertAxes(f.samples.at(-1), 0, 2, 3);
     assert.equal(f.samples.at(-1).timestamp, 30);
-    assert.equal(f.samples.at(-1).rotationRate, 10);
+    assert.equal(f.samples.at(-1).rotationRate, 0);
 });
 
 test('upright camera mount, roll and pitch, with signed acceleration in all three axes', () => {
@@ -98,7 +99,7 @@ test('rejects missing gyro/linear acceleration; stable attitude can outlive atti
     const f = fixture();
     f.manager.start(0);
     f.attitude(0, 0, 0, 0);
-    for (let t = 20; t <= 2200; t += 20) f.move(t, 0, 0, 0, t % 40 ? 2 : -2);
+    for (let t = 20; t <= 2200; t += 20) f.move(t, 0, 0, 0, [0, t % 40 ? 2 : -2, 0]);
     assert.equal(f.samples.length, 110);
     f.manager.calibrate(180);
     f.move(2220, 0, 1, 0);
@@ -260,7 +261,7 @@ test('airborne session starts on the nose without a manual heading or a stationa
         const f = fixture();
         f.manager.startInFlight();
         f.attitude(0, 130, 0, 0, absolute);
-        f.move(20, 1, 2, 0, 5);
+        f.move(20, 1, 2, 0);
         assertAxes(f.samples.at(-1), 1, 2, 0);
         assert.equal(f.samples.at(-1).reference, 'local');
         assert.ok(Math.abs(f.samples.at(-1).heading) < 1e-8);
@@ -298,5 +299,106 @@ test('airborne local axes re-anchor after a gap, null gyro stream or provider ch
         assert.equal(f.samples.at(-1).timestamp, t + 20);
         assert.ok(Math.abs(f.samples.at(-1).heading) < 1e-8);
         assertAxes(f.samples.at(-1), 0, 1, 0);
+    }
+});
+
+test('four-metre pilot arm removes yaw and pitch accelerations while preserving actual translation', () => {
+    const rad = Math.PI / 180;
+    for (const axis of ['pitch', 'yaw']) {
+        for (const polarity of [1, -1]) {
+            const f = fixture();
+            f.manager.startInFlight();
+            // A smooth turn about the CG, including acceleration and braking.
+            // The CG concurrently accelerates along three fixed world axes.
+            const total = 2.4, peakRate = 0.65, east = 0.61, north = -0.27, up = 0.34;
+            for (let ms = 0; ms <= 2600; ms += 20) {
+                const t = Math.max(0, Math.min(total, (ms - 100) / 1000));
+                const phase = 2 * Math.PI * t / total;
+                const angle = peakRate * (t - total * Math.sin(phase) / (2 * Math.PI)) / 2;
+                const omega = peakRate * (1 - Math.cos(phase)) / 2;
+                const angularAcceleration = peakRate * Math.PI / total * Math.sin(phase);
+                const c = Math.cos(angle), s = Math.sin(angle), radial = -4 * omega ** 2;
+                if (axis === 'pitch') {
+                    f.attitude(ms, 0, angle / rad, 0);
+                    f.move(ms, polarity * east, polarity * (c * north + s * up + radial),
+                        polarity * (-s * north + c * up + 4 * angularAcceleration), [omega / rad, 0, 0], polarity);
+                } else {
+                    f.attitude(ms, angle / rad, 0, 0);
+                    f.move(ms, polarity * (c * east + s * north - 4 * angularAcceleration),
+                        polarity * (-s * east + c * north + radial), polarity * up, [0, 0, omega / rad], polarity);
+                }
+                const sample = f.samples.at(-1);
+                assert.equal(sample?.timestamp, ms);
+                const error = Math.hypot(sample.east - east, sample.north - north, sample.up - up);
+                assert.ok(error < 0.003, `${axis} acceleration error of ${error} at ${ms} ms`);
+            }
+        }
+    }
+});
+
+test('steady yaw in a banked landscape mount removes radial acceleration and restarts after a rate gap', () => {
+    const f = fixture(), rad = Math.PI / 180;
+    f.target.screen = { orientation: { angle: 90 } };
+    f.manager.startInFlight();
+    const roll = 20 * rad, omega = 0.5;
+    // Rz(yaw) Ry(roll). The rotation axis in device coordinates is
+    // (-sin roll, 0, cos roll); the landscape nose and pilot arm point along +X.
+    const s = Math.sin(roll), c = Math.cos(roll);
+    const rates = [-s * omega / rad, 0, c * omega / rad];
+    function turn(ms) {
+        f.attitude(ms, (ms / 1000) * omega / rad, 0, 20);
+        f.move(ms, -4 * c * c * omega ** 2, 0, -4 * s * c * omega ** 2, rates);
+    }
+    for (let time = 0; time <= 1000; time += 20) {
+        turn(time);
+        if (time < 60) assert.equal(f.samples.length, 0);
+        else {
+            const sample = f.samples.at(-1);
+            assert.equal(sample.timestamp, time);
+            assert.ok(Math.hypot(sample.east, sample.north, sample.up) < 0.001);
+        }
+    }
+    f.move(1020, 1, 0, 0, null);
+    turn(1040);
+    assert.equal(f.samples.at(-1).timestamp, 1000);
+    for (let time = 1060; time <= 1120; time += 20) turn(time);
+    assert.equal(f.samples.at(-1).timestamp, 1120);
+    turn(1600);
+    assert.equal(f.samples.at(-1).timestamp, 1120);
+});
+
+test('forward history follows pitch, retains dated observations and rejects a lost frame', () => {
+    const f = fixture();
+    f.manager.startInFlight();
+    f.attitude(0, 23, 0, 0);
+    f.attitude(50, 23, 30, 0);
+    const initial = f.manager.forwardAt(0), pitched = f.manager.forwardAt(50);
+    assertAxes(initial, 0, 1, 0);
+    assertAxes(pitched, 0, Math.cos(Math.PI / 6), 0.5);
+    assert.ok(Math.abs(f.manager.forwardAt(25).up - Math.sin(Math.PI / 12)) < 1e-8);
+    f.move(100, 0, 0, 0, 80);
+    assert.equal(f.manager.forwardAt(100), null);
+    f.attitude(120, 25, 30, 0, true);
+    assert.equal(f.manager.forwardAt(50), null);
+    assert.ok(f.manager.forwardAt(120));
+});
+
+test('a smooth turn reported by attitude with a stuck gyro cannot drive an inertial trend', () => {
+    for (const interval of [20, 50, 100]) {
+        const f = fixture();
+        f.manager.startInFlight();
+        for (let t = 0; t <= 1000; t += interval) {
+            f.attitude(t, 30 * t / 1000, 0, 0);
+            f.move(t, 0, -4 * (Math.PI / 6) ** 2, 0);
+        }
+        assert.ok(f.samples.at(-1).timestamp <= 2 * interval);
+        assert.ok(f.interruptions() > 0);
+        // A subsequent steady pose and valid motion resume normally.
+        for (let t = 1000 + interval; t <= 1600; t += interval) {
+            f.attitude(t, 30, 0, 0);
+            f.move(t, 0, 0, 0);
+        }
+        assert.equal(f.samples.at(-1).timestamp, 1600);
+        assertAxes(f.samples.at(-1), 0, 0, 0);
     }
 });

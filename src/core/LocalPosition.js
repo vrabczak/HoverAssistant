@@ -1,3 +1,5 @@
+import { PILOT_FORWARD_OFFSET_M } from './AircraftGeometry.js';
+
 // Local WGS84 tangent plane for the few metres around a hover reference.
 const RAD = Math.PI / 180;
 const A = 6378137;
@@ -30,6 +32,16 @@ export function fromLocalMeters(origin, east, north) {
         longitude: wrapLongitude(origin.longitude + east / scale.east),
         latitude: origin.latitude + north / scale.north
     };
+}
+
+// forward is the aircraft nose unit vector in geographic east/north/up at the fix time.
+export function gpsFixAtCG(fix, forward) {
+    const position = fromLocalMeters(fix,
+        -PILOT_FORWARD_OFFSET_M * forward.east, -PILOT_FORWARD_OFFSET_M * forward.north);
+    return { ...fix, ...position,
+        altitude: Number.isFinite(fix.altitude) ? fix.altitude - PILOT_FORWARD_OFFSET_M * forward.up : null,
+        // Browser course and speed belong to the phone.
+        heading: null, speed: null };
 }
 
 // GPS sets the initial position and gently pulls the predicted position back.

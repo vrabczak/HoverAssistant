@@ -5,12 +5,12 @@ A single-page web application that shows a helicopter’s estimated position rel
 ## Features
 
 - **GPS positioning** with optional motion-sensor updates between fixes
-- **Aircraft heading** entered from the aircraft instrument or set by dragging the compass. Motion sensors track subsequent turns.
+- **Magnetic heading** entered from the helicopter’s heading indicator or set by dragging the compass. Motion sensors track subsequent turns.
 - **Day/Night theme system** with automatic detection and manual toggle
 - **Visual grid display** (1-meter scale, 5-meter range)
 - **Concentric circles** at radii of 1, 2, 3 and 4 meters inside the 5-meter compass ring
 - **Aircraft-centered display** with a house showing the direction back to the marked point
-- **Heading-relative navigation** with the marked point on the nose-up compass when true heading is available
+- **Heading-relative navigation** with the marked point on the nose-up compass once magnetic heading is set
 - **Cardinal direction labels** (N/S/E/W) that rotate with compass orientation
 - **Offline capability** - runs as a single HTML file
 - **Mobile-optimized** interface for use on tablets and smartphones
@@ -38,10 +38,15 @@ A single-page web application that shows a helicopter’s estimated position rel
 ## Usage
 
 1. Place the tablet on your thigh, screen up and rear camera facing the floor. Point the top edge roughly towards the nose and keep it steady relative to the cockpit. Turning your leg or the tablet also changes the measured heading.
-2. Open the app over HTTPS and allow location and motion access. Tracking starts immediately, including in flight. Once a recent GPS fix is available, press **Mark Position** to set or replace the hover reference.
-3. On the ground or in flight, open **Set up motion**, enter the current HDG from the aircraft instrument and choose **Set heading**. You can enter it before the first motion sample. You can also drag the compass until HDG matches the instrument. The display follows subsequent turns. If the instrument gives a magnetic heading or its reference is unknown, leave **Instrument shows true heading (°T)** unchecked. Select it when the instrument reads true heading to place the marked point on the main compass.
-4. If stationary on the ground, you can obtain a velocity estimate from a known rest point. Under normal vibration, open **Set up motion**, enter the current indicated heading, choose **Calibrate on ground** and keep the tablet still for four seconds.
-5. Hiding the app pauses the sensors. Returning resumes previously enabled sensors in flight mode with a fresh motion reference. **Set up motion** also lets you restart without calibration or turn the sensors off.
+2. Open the app over HTTPS and allow location and motion access. Tracking starts immediately, including in flight.
+3. On the ground or in flight, open **Set up motion**, enter the magnetic heading exactly as shown on the helicopter’s heading indicator and choose **Set heading**. You can enter it before the first motion sample or drag the compass until HDG matches the instrument. The display follows subsequent turns.
+4. To mark the center of gravity (CG), set the magnetic heading, wait for a fresh GPS fix with valid tablet orientation and press **Mark Position**. The GPS status shows **CG** for a compensated mark. If the heading or orientation is unavailable at the time of the fix, you can mark the **tablet** position. An existing tablet mark keeps that reference until you mark again. **CG unavailable** means the app is waiting for a fix with valid orientation before comparing it to the saved CG.
+5. If stationary on the ground, you can obtain a velocity estimate from a known rest point. Under normal vibration, open **Set up motion**, enter the current magnetic heading, choose **Calibrate on ground** and keep the tablet still for four seconds.
+6. Hiding the app pauses the sensors. Returning resumes previously enabled sensors in flight mode with a fresh motion reference. **Set up motion** also lets you restart without calibration or turn the sensors off.
+
+The app uses a fixed magnetic declination of **5.5° east** at every location. If the helicopter indicates 090°M, enter 90. The compass shows 90° and the app uses 095.5° true for GPS calculations. It subtracts 5.5° from a true GPS bearing to display the magnetic bearing to the marked point.
+
+The app models the tablet and its GPS receiver **4.0 m ahead of the CG**, on the longitudinal axis. It uses the change in rotational velocity at the tablet to correct horizontal and vertical acceleration. It also accounts for the tablet's pitch-induced height change when using a barometer. These corrections work with local heading. To correct a GPS fix to the CG, the app uses the converted true heading and the tablet orientation at the time of the fix. The distance is fixed in [AircraftGeometry.js](src/core/AircraftGeometry.js).
 
 ### Display Elements
 
@@ -49,20 +54,20 @@ A single-page web application that shows a helicopter’s estimated position rel
 - **Green grid:** 1-meter scale grid extending 5 meters in each direction
 - **Green circles:** Distance rings at 1m, 2m, 3m, and 4m radius
 - **Compass ring:** Outer 5m circle with interactive heading selection
-- **N/S/E/W labels:** Cardinal directions that rotate with selected heading
-- **HDG** shows the indicated heading and follows turns detected by the tablet. If the tablet shifts on your thigh or HDG drifts, realign it with the aircraft instrument.
-- **Marked point** reaches the rim at 5 m and stays there along its bearing beyond that distance. The distance and bearing below the compass continue to the actual mark. With a magnetic or unknown heading reference, a small north-up compass shows the house while the main compass shows motion relative to the nose.
+- **N/S/E/W labels** show magnetic cardinal directions and rotate with the selected heading.
+- **HDG (°M)** shows the indicated magnetic heading and follows turns detected by the tablet. If the tablet shifts on your thigh or HDG drifts, realign it with the helicopter’s heading indicator.
+- **Marked point** reaches the rim at 5 m and stays there along its bearing beyond that distance. The readouts below the compass show the distance and magnetic bearing to the mark. While tracking motion without an aligned heading, the app shows the house in a separate inset with magnetic north at the top.
 - **Acceleration** is the hollow circle. Its direction gives the direction of horizontal acceleration. Its distance from center grows linearly up to 2 m/s². Above that value the circle stays at the rim and the number below continues beyond the scale.
 - **Velocity** is the arrow. Above 10 m/s its tip stays at the rim and the numeric estimate continues above 10 m/s. After ground calibration the blue arrow represents estimated velocity. When starting in flight the aircraft’s initial velocity is unknown. The amber arrow shows a measured change in velocity (Δv), with the nose at the top of the display. Speed and acceleration can point in opposite directions during braking.
 - **Vertical trend** uses the bar to the right of the compass with zero at the center and endpoints at ±5 m/s. The signed number below continues beyond the scale. In flight, **Vertical Δv** also indicates a change from the starting velocity. The marker disappears and the readout shows a dash when an estimate is unavailable.
 
-GPS fixes anchor the position. With ground calibration and a known true heading, the app can also use the horizontal velocity estimate between fixes. After a loss of the sensor heading reference, set HDG from the aircraft instrument again. An IMU impulse is required to start the velocity arrow. When an airborne change in velocity no longer has recent inertial support, the arrow disappears. Standard Safari and Chrome use inertial sensors for the vertical estimate. A native host can supply barometer readings through `navigator.barometer.watchPressure` and `clearWatch`. A sustained pressure trend can establish a vertical speed even when starting during a steady climb or descent. The status shows **IMU + baro** when pressure contributes.
+GPS fixes anchor the position. With ground calibration and an aligned magnetic heading, the app can also use the horizontal velocity estimate between fixes. After a loss of the sensor heading reference, set HDG from the aircraft instrument again. An IMU impulse is required to start the velocity arrow. When an airborne change in velocity no longer has recent inertial support, the arrow disappears. Standard Safari and Chrome use inertial sensors for the vertical estimate. A native host can supply barometer readings through `navigator.barometer.watchPressure` and `clearWatch`. A sustained pressure trend can establish a vertical speed even when starting during a steady climb or descent. The status shows **IMU + baro** when pressure contributes.
 
 The app processes motion samples as the browser delivers them and uses each sample’s timestamp. The horizontal filter averages samples in blocks of about 140 ms (roughly seven block updates per second). A new velocity arrow requires a consistent acceleration across multiple blocks.
 
 ### Interactive Compass Controls
 
-Drag anywhere on the compass until HDG matches the aircraft instrument, then release. Subsequent turns update HDG from the new value. Open **Set up motion** to enter an exact number or change whether the instrument reads true heading.
+Drag anywhere on the compass until HDG matches the helicopter’s magnetic heading, then release. Subsequent turns update HDG from the new value. Open **Set up motion** to enter an exact number.
 
 ### Theme System (Day/Night Mode)
 
@@ -206,7 +211,7 @@ The modular architecture supports easy addition of new features:
 
 - **Multiple reference points:** Support for waypoint navigation
 - **Flight logging:** Position history and track recording
-- **Advanced compass features:** Magnetic declination, wind correction
+- **Wind correction** for the compass
 - **Heading presets:** Quick selection of common headings
 - **Advanced settings:** Customizable display options
 - **Export functionality:** Position data export capabilities

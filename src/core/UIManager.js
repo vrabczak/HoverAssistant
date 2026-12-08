@@ -43,7 +43,6 @@ export class UIManager {
             motionFlight: document.getElementById('motion-flight'),
             motionAlign: document.getElementById('motion-align'),
             headingInput: document.getElementById('calibration-heading'),
-            headingTrue: document.getElementById('heading-true'),
             trendValue: document.getElementById('trend-value'),
             verticalValue: document.getElementById('vertical-value'),
             verticalGauge: document.getElementById('vertical-gauge'),
@@ -80,10 +79,7 @@ export class UIManager {
      */
     setupEventListeners() {
         const el = this.elements;
-        const headingEntry = () => ({
-            heading: el.headingInput.valueAsNumber % 360,
-            isTrue: el.headingTrue.checked
-        });
+        const headingEntry = () => ({ heading: el.headingInput.valueAsNumber % 360 });
         el.motionButton.addEventListener('click', () => this.emit('ui:motion-setup'));
         el.motionFlight.addEventListener('click', () => {
             el.motionModal.classList.add('hidden');
@@ -156,7 +152,7 @@ export class UIManager {
     /**
      * Update GPS status indicator
      */
-    updateGPSStatus(status, accuracy = null) {
+    updateGPSStatus(status, accuracy = null, reference = '') {
         const statusElement = this.elements.gpsStatus;
         const accuracyElement = this.elements.accuracyStatus;
 
@@ -166,7 +162,7 @@ export class UIManager {
 
         switch (status) {
             case 'connected':
-                statusElement.textContent = 'GPS: Connected';
+                statusElement.textContent = reference ? `GPS: Connected · ${reference}` : 'GPS: Connected';
                 statusElement.classList.add('connected');
                 if (accuracy !== null) {
                     accuracyElement.textContent = `Accuracy: ${Math.round(accuracy)}m`;
@@ -204,9 +200,8 @@ export class UIManager {
         this.elements.bearingValue.textContent = distance < 0.1 ? '—' : `${Math.round(bearing) % 360}°`;
     }
 
-    showMotionSetup(heading, active, isTrue = false) {
+    showMotionSetup(heading, active) {
         this.elements.motionOff.hidden = !active;
-        this.elements.headingTrue.checked = isTrue;
         this.elements.headingInput.value = Number.isFinite(heading) ? String(Math.round(heading) % 360) : '';
         this.elements.motionModal.classList.remove('hidden');
         this.elements.headingInput.focus();

@@ -126,8 +126,8 @@ async function run() {
         };
         const viewport = (width, height) => send('Emulation.setDeviceMetricsOverride',
             { width, height, deviceScaleFactor: 1, mobile: true });
-        const fix = (offsetEast, accuracy, speed = 0) => send('Emulation.setGeolocationOverride',
-            { latitude: 50, longitude: 14 + offsetEast / 71700, accuracy, speed, heading: 90 });
+        const fix = (offsetEast, accuracy, speed = 0, offsetNorth = 0) => send('Emulation.setGeolocationOverride',
+            { latitude: 50 + offsetNorth / 111229, longitude: 14 + offsetEast / 71696, accuracy, speed, heading: 90 });
         const gaugeReading = () => evaluate(`(() => {
             const marker = document.getElementById('vertical-marker');
             const zero = document.getElementById('vertical-zero').getBoundingClientRect();
@@ -207,10 +207,24 @@ async function run() {
             window.accel = {x:0,y:0,z:0};
             window.fixtureYaw = 0;
             window.fixtureTimer = setInterval(() => {
+                let {x,y,z} = window.accel;
+                let yawRate = 0;
+                if (window.turnStart != null) {
+                    // A four-second quarter turn about a stationary CG. Generate
+                    // acceleration at the tablet 4 m forward, with clockwise yaw.
+                    const u = Math.min(1, (performance.now() - window.turnStart) / 4000);
+                    const angle = 90 * u**3 * (10 - 15*u + 6*u*u);
+                    const w = Math.PI / 8 * 30 * u*u * (1-u)**2;
+                    const dw = Math.PI / 32 * 60 * u * (1-u) * (1-2*u);
+                    window.fixtureYaw = (360-angle) % 360;
+                    yawRate = -w * 180/Math.PI;
+                    x += 4 * dw;
+                    y -= 4 * w*w;
+                }
                 dispatchEvent(new DeviceOrientationEvent('deviceorientation',{alpha:fixtureYaw,beta:0,gamma:0,absolute:false}));
-                dispatchEvent(new DeviceMotionEvent('devicemotion',{acceleration:window.accel,
-                    accelerationIncludingGravity:{x:accel.x,y:accel.y,z:9.81+accel.z},
-                    rotationRate:{alpha:0,beta:0,gamma:0},interval:20}));
+                dispatchEvent(new DeviceMotionEvent('devicemotion',{acceleration:{x,y,z},
+                    accelerationIncludingGravity:{x,y,z:9.81+z},
+                    rotationRate:{alpha:0,beta:0,gamma:yawRate},interval:20}));
             },20);
         })()`);
         await click('#grant-permission');
@@ -325,14 +339,16 @@ async function run() {
         await expectHeading(180);
         await evaluate('window.fixtureYaw=46');
         await expectHeading(170);
-        assert.ok(await homeInsetVisible(), 'Indicated HDG alone leaves GPS on the north-up inset');
+        assert.equal(await homeInsetVisible(), false, 'A magnetic heading locates the mark on the main compass');
         assert.equal(await text('distance-value'), '0.0 m');
         await evaluate('window.fixtureYaw=0');
         await expectHeading(216);
         await fix(30, 2);
-        await waitFor(async () => parseFloat(await text('distance-value')) > 5 &&
-            (await paint('home','home-inset-canvas')).x < -3, 'off-scale westward home stays visible in north-up inset');
-        assert.equal((await paint('home')).count, 0, 'Unaligned main compass has no earth-fixed home icon');
+        await waitFor(async () => {
+            const home = await paint('home');
+            return parseFloat(await text('distance-value')) > 5 && home.x > 3 && home.y < -3;
+        }, 'off-scale westward home is ahead and right on the southwest-facing compass');
+        assert.equal(await text('bearing-value'), '265°', 'Westward GPS bearing uses magnetic north');
         await evaluate('window.accel={x:1.6,y:0,z:1.5}');
         await waitFor(async () => parseFloat(await text('trend-value')) > 0.15 &&
             (await text('vertical-value')).startsWith('+') && await relativeArrowVisible(),
@@ -348,14 +364,13 @@ async function run() {
         }, 'contrasting in-flight arrow and matching readout after theme switch');
         await checkAccelerationRing(true);
         await inputHeading(90);
-        await click('#heading-true');
         await click('#motion-align');
         await waitFor(async () => !(await homeInsetVisible()) && (await paint('home')).y > 5,
             'westward home appears aft on east-facing aligned compass');
         const alignedHome = await paint('home');
         assert.ok(alignedHome.y > alignedHome.height * 0.30 && alignedHome.y < alignedHome.height / 2 - 3,
             'Off-scale home remains visible near the aft rim');
-        assert.equal(await relativeArrowVisible(), true, 'Aligning true heading preserves the live amber trend');
+        assert.equal(await relativeArrowVisible(), true, 'Aligning magnetic heading preserves the live amber trend');
         assert.ok(await relativeLabels(), 'Heading alignment keeps the in-flight estimators');
         console.log('In-flight change:', await text('trend-value'), await text('vertical-value'));
         await evaluate('window.accel={x:0,y:0,z:0}; window.fixtureYaw=270');
@@ -443,9 +458,36 @@ async function run() {
             'moving tablet cannot establish rest');
         await evaluate('window.fixtureYaw=340');
         await expectHeading(5);
+        await evaluate('window.accel={x:0,y:0,z:0}; window.fixtureYaw=0');
+        await click('#motion-setup');
+        await click('#motion-flight');
+        await delay(200);
+        await inputHeading(0);
+        await click('#motion-align');
+        await expectHeading(0);
+        await delay(150);
+        // A 0° magnetic nose points 5.5° east of true north.
+        const seatEast = 4 * Math.sin(5.5 * Math.PI / 180), seatNorth = 4 * Math.cos(5.5 * Math.PI / 180);
+        await fix(seatEast, 1, 0, seatNorth);
+        await waitFor(async () => (await text('accuracy-status')).includes('1m'), 'GPS at initial seat position');
+        await click('#mark-button');
+        await waitFor(async () => (await text('gps-status')).endsWith('CG') && (await text('distance-value')) === '0.0 m',
+            'mark belongs to the center of gravity');
+        await evaluate('window.turnStart=performance.now()');
+        for (const target of [20, 45, 70]) {
+            await waitFor(async () => parseInt(await text('heading-value'),10) >= target, 'physical yaw turn');
+            assert.equal(parseFloat(await text('acceleration-value')), 0, 'pure yaw has zero indicated CG acceleration');
+            assert.equal(await text('trend-value'), '—', 'pure yaw does not start a CG velocity arrow');
+        }
+        await expectHeading(90);
+        await delay(250);
+        await fix(seatNorth, 2, 0, -seatEast); // Tablet after a right quarter turn around the same CG.
+        await waitFor(async () => (await text('accuracy-status')).includes('2m'), 'GPS at final seat position');
+        assert.ok((await text('gps-status')).endsWith('CG'));
+        assert.equal(await text('distance-value'), '0.0 m', 'a physical quarter turn preserves the marked CG');
         assert.deepEqual(await evaluate('motionPermissions'), [true, true], 'Resume reuses granted permission');
         assert.deepEqual(exceptions, []);
-        console.log('PASS: entered and dragged HDG follows turns, GPS home, inertial cues, calibration and resume');
+        console.log('PASS: heading, GPS home, inertial cues and a 90° turn with the tablet 4 m ahead of the CG');
     } catch (error) {
         if (evaluate && ws?.readyState === WebSocket.OPEN) {
             console.error('Page state:', await evaluate("document.body.innerText.slice(0,1000)").catch(() => 'unavailable'));

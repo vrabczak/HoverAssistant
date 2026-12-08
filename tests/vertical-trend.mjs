@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { VerticalTrend } from '../src/core/VerticalTrend.js';
+import { PILOT_FORWARD_OFFSET_M } from '../src/core/AircraftGeometry.js';
 
-function fixture(withPressure = true) {
+function fixture(withPressure = true, forwardAt = () => ({ up: 0 })) {
     let time = 0, success, failure, cleared = 0;
     const timeOrigin = 1700000000000;
     const navigator = withPressure ? { barometer: {
         watchPressure(onSample, onError) { success = onSample; failure = onError; return 0; },
         clearWatch(id) { assert.equal(id, 0); cleared++; }
     } } : {};
-    const trend = new VerticalTrend({ performance: { now: () => time, timeOrigin }, navigator });
+    const trend = new VerticalTrend({ performance: { now: () => time, timeOrigin }, navigator }, forwardAt);
     const pressure = (value, stamp = timeOrigin + time, unit = 'hPa') =>
         success?.({ val: value, timestamp: stamp, unit });
     return {
@@ -119,4 +120,43 @@ test('one pressure spike or step cannot produce an airborne climb or descent', (
             assert.equal(state.active, false);
         }
     }
+});
+
+test('pitch about the CG contributes no pressure-derived climb and preserves a real climb or descent', () => {
+    const pitchUp = t => Math.sin((t / 1000 - 2) * 0.1);
+    for (const cgRate of [0, -0.75, 0.75]) {
+        const f = fixture(true, t => ({ up: pitchUp(t) }));
+        f.trend.startInFlight(0);
+        f.trend.startPressure();
+        const state = f.run(4800, 0, t => cgRate * t / 1000 + PILOT_FORWARD_OFFSET_M * pitchUp(t));
+        assert.equal(state.source, 'IMU + baro');
+        assert.equal(state.active, cgRate !== 0);
+        assert.ok(Math.abs(state.speed - cgRate) < 0.01);
+    }
+});
+
+test('pressure compensation uses capture time and discards a pressure baseline across an attitude gap', () => {
+    const times = [];
+    let attitudeAvailable = true;
+    const pitchUp = t => 0.3 * Math.sin(t / 1000);
+    const f = fixture(true, t => {
+        times.push(t);
+        return attitudeAvailable ? { up: pitchUp(t) } : null;
+    });
+    f.trend.startInFlight(0);
+    f.trend.startPressure();
+    const height = t => t / 1000 + PILOT_FORWARD_OFFSET_M * pitchUp(t);
+    const confirmed = f.run(4400, 0, height);
+    assert.equal(confirmed.source, 'IMU + baro');
+
+    f.run(600);
+    f.pressure(1000 * Math.exp(-height(4600) / 8430), 4600);
+    assert.equal(times.at(-1), 4600);
+    assert.ok(Math.abs(f.trend.pressureSamples.at(-1).height - 4.6) < 1e-8);
+
+    attitudeAvailable = false;
+    assert.equal(f.run(200, 0, height).source, 'IMU');
+    attitudeAvailable = true;
+    assert.equal(f.run(1800, 0, height).source, 'IMU');
+    assert.equal(f.run(2600, 0, height).source, 'IMU + baro');
 });
