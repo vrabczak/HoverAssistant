@@ -84,6 +84,22 @@ test('flat: selected heading calibrates yaw; subsequent yaw rotates horizontal a
     assert.equal(f.samples.at(-1).rotationRate, 0);
 });
 
+test('walking mode tracks the handset without inventing motion during a wrist turn', () => {
+    const f = fixture();
+    f.manager.startWalkTest();
+    for (let time = 0; time <= 1000; time += 20) {
+        const angle = 20 * (time / 1000) ** 2;
+        const angularRate = 40 * time / 1000;
+        f.attitude(time, angle, 0, 0);
+        f.move(time, 0, 0, 0, [0, 0, angularRate]);
+        assertAxes(f.samples.at(-1), 0, 0, 0);
+    }
+    assert.equal(f.samples.length, 51);
+    f.attitude(1020, 30, 0, 0);
+    f.move(1020, 0, 0.3, 0);
+    assertAxes(f.samples.at(-1), -0.15, 0.3 * Math.cos(Math.PI / 6), 0);
+});
+
 test('upright camera mount, roll and pitch, with signed acceleration in all three axes', () => {
     const f = fixture();
     f.manager.start(0);

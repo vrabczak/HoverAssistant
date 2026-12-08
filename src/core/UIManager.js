@@ -41,6 +41,7 @@ export class UIManager {
             motionCancel: document.getElementById('motion-cancel'),
             motionOff: document.getElementById('motion-off'),
             motionFlight: document.getElementById('motion-flight'),
+            walkTest: document.getElementById('walk-test'),
             motionAlign: document.getElementById('motion-align'),
             headingInput: document.getElementById('calibration-heading'),
             trendValue: document.getElementById('trend-value'),
@@ -84,6 +85,10 @@ export class UIManager {
         el.motionFlight.addEventListener('click', () => {
             el.motionModal.classList.add('hidden');
             this.emit('ui:motion-flight');
+        });
+        el.walkTest.addEventListener('click', () => {
+            el.motionModal.classList.add('hidden');
+            this.emit('ui:walk-test');
         });
         el.motionAlign.addEventListener('click', () => {
             if (!el.headingInput.reportValidity()) return;
@@ -207,9 +212,10 @@ export class UIManager {
         this.elements.headingInput.focus();
     }
 
-    showTrends(horizontal, vertical, status, inFlight = false) {
+    showTrends(horizontal, vertical, status, inFlight = false, walkTest = false) {
         const horizontalValid = horizontal?.active && horizontal.observed !== false;
-        const horizontalText = horizontalValid ? `${horizontal.speed.toFixed(1)} m/s` : '—';
+        const horizontalText = horizontalValid || (walkTest && horizontal?.observed)
+            ? `${horizontal.speed.toFixed(1)} m/s` : '—';
         const available = vertical?.quality === 'good' && vertical.observed !== false && Number.isFinite(vertical.speed);
         const relativeVertical = inFlight && vertical?.relative !== false;
         const acceleration = horizontal?.acceleration;
@@ -230,7 +236,7 @@ export class UIManager {
             gauge.style.setProperty('--level', `${50 - 50 * scaled}%`);
         }
         for (const [element, value] of [
-            [this.elements.horizontalLabel, inFlight ? 'Uncalibrated Δv' : 'Horizontal speed'],
+            [this.elements.horizontalLabel, walkTest ? 'Walking speed' : inFlight ? 'Uncalibrated Δv' : 'Horizontal speed'],
             [this.elements.accelerationValue, accelerationText],
             [this.elements.verticalLabel, relativeVertical ? 'Vertical Δv' : 'Vertical trend'],
             [this.elements.trendValue, horizontalText],

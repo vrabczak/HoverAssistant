@@ -76,9 +76,14 @@ export class MotionSensorManager {
         this.startSession(null, true);
     }
 
-    startSession(headingDegrees, inFlight) {
+    startWalkTest() {
+        this.startSession(null, false, true);
+    }
+
+    startSession(headingDegrees, inFlight, walkTest = false) {
         this.stop();
         this.inFlight = inFlight;
+        this.walkTest = walkTest;
         this.active = true;
         this.unavailable = false;
         this.lastMotion = null;
@@ -349,7 +354,8 @@ export class MotionSensorManager {
         const ax = sign * a.x - (bias?.device[0] ?? 0);
         const ay = sign * a.y - (bias?.device[1] ?? 0);
         const az = sign * a.z - (bias?.device[2] ?? 0);
-        const corrected = this.accelerationAtCenter(time, [ax, ay, az], rate);
+        const acceleration = [ax, ay, az];
+        const corrected = this.walkTest ? this.toReference(acceleration) : this.accelerationAtCenter(time, acceleration, rate);
         if (!corrected) {
             this.signalUnavailable();
             return;
@@ -382,7 +388,7 @@ export class MotionSensorManager {
 
     checkReferenceGap(time) {
         if (this.lastAttitudeEvidence !== null && time - this.lastAttitudeEvidence > RECALIBRATION_GAP_MS &&
-            (this.inFlight || this.frameIsAbsolute === false)) this.loseReference(time);
+            (this.inFlight || this.walkTest || this.frameIsAbsolute === false)) this.loseReference(time);
     }
 
     loseReference(time) {
@@ -394,7 +400,7 @@ export class MotionSensorManager {
         this.yaw = null;
         // A new local frame can still track turns. Its acceleration cannot
         // carry the former geographic calibration or its ENU bias.
-        this.inFlight = true;
+        this.inFlight = !this.walkTest;
         this.geographicFrame = false;
         this.pendingHeading = 0;
         this.bias = null;
@@ -418,6 +424,7 @@ export class MotionSensorManager {
         this.forwardHistory.clear();
         this.armSamples = [];
         this.inFlight = false;
+        this.walkTest = false;
         this.geographicFrame = false;
         this.bias = null;
         this.axes = null;

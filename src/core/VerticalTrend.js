@@ -29,9 +29,9 @@ export class VerticalTrend {
         this.inertial.updatePosition({}); // Discard the previous relative-height anchor.
     }
 
-    startCalibration(now) {
+    startCalibration(now, options) {
         this.clearPressureTrend();
-        this.inertial.startCalibration(now);
+        this.inertial.startCalibration(now, options);
         return this.getState(now);
     }
 

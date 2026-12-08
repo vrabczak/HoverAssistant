@@ -4,6 +4,8 @@ import { VerticalTrend } from './VerticalTrend.js';
 import { gpsFixAtCG, LocalPosition } from './LocalPosition.js';
 import { magneticBearing, magneticToTrue, normalizeHeading } from './MagneticHeading.js';
 
+const WALK_SPEED_SCALE = 2;
+
 function rotateHorizontal({ east, north }, degrees) {
     const angle = degrees * Math.PI / 180;
     const cos = Math.cos(angle), sin = Math.sin(angle);
@@ -45,6 +47,7 @@ export class HoverAssistant {
         this.motionAuthorized = false;
         this.resumeMotion = false;
         this.inFlight = false;
+        this.walkTest = false;
         this.motionUnavailable = false;
 
         this.eventListeners = new Map();
@@ -121,6 +124,7 @@ export class HoverAssistant {
         });
         this.uiManager.addEventListener('ui:calibrate', event => this.startMotion(event.detail.heading));
         this.uiManager.addEventListener('ui:motion-flight', () => this.startMotion());
+        this.uiManager.addEventListener('ui:walk-test', () => this.startMotion(null, true));
         this.uiManager.addEventListener('ui:motion-off', () => this.stopMotion('Motion sensors off'));
 
         this.uiManager.addEventListener('ui:permission-granted', () => {
@@ -277,9 +281,10 @@ export class HoverAssistant {
             this.calculateBearing(this.currentPosition, this.markedPosition));
     }
 
-    async startMotion(heading = null) {
-        const initialHeading = heading ?? this.indicatedHeading();
+    async startMotion(heading = null, walkTest = false) {
+        const initialHeading = walkTest ? null : heading ?? this.indicatedHeading();
         this.stopMotion('Requesting motion sensors…');
+        this.walkTest = walkTest;
         this.pendingHeading = initialHeading;
         this.pendingHeadingTime = performance.now();
         this.updateHeadingDisplay();
@@ -300,22 +305,29 @@ export class HoverAssistant {
         }
         this.motionLive = true;
         this.motionUnavailable = false;
-        this.inFlight = heading === null;
-        this.biasApplied = false;
+        this.inFlight = heading === null && !walkTest;
         this.groundCalibrationFailed = false;
         const now = performance.now();
         if (this.inFlight) {
+            this.biasApplied = false;
             this.horizontal.startInFlight(now);
             this.vertical.startInFlight(now);
             this.motion.startInFlight();
         } else {
-            this.horizontal.startCalibration(now);
-            this.vertical.startCalibration(now);
+            this.startMotionCalibration(now);
             // Keep the estimators in one fixed frame when the pilot adjusts HDG.
-            this.motion.start();
+            if (walkTest) this.motion.startWalkTest();
+            else this.motion.start();
         }
-        this.vertical.startPressure();
+        if (!walkTest) this.vertical.startPressure();
         this.refresh();
+    }
+
+    startMotionCalibration(now) {
+        const options = { walkTest: this.walkTest };
+        this.horizontal.startCalibration(now, options);
+        this.vertical.startCalibration(now, options);
+        this.biasApplied = false;
     }
 
     stopMotion(message) {
@@ -371,6 +383,10 @@ export class HoverAssistant {
         this.motionUnavailable = true;
         if (this.cgPosition) this.cgPosition.motionTime = null;
         this.rateStart = this.sampleRate = null;
+        if (this.walkTest && this.biasApplied) {
+            this.motion.setCalibrationBias(null);
+            this.startMotionCalibration(performance.now());
+        }
         // Let the calibration timeout handle incomplete data on startup.
         if (this.inFlight || this.horizontal.getState().calibration === 'calibrated') this.horizontal.reset();
         if (this.inFlight || this.vertical.getState().calibration === 'calibrated') this.vertical.reset();
@@ -386,6 +402,10 @@ export class HoverAssistant {
         const now = performance.now();
         let h = this.horizontal.getState(now), v = this.vertical.getState(now);
         if (h.calibration === 'failed' || v.calibration === 'failed') {
+            if (this.walkTest) {
+                this.stopMotion('Walk test needs steady motion sensors · restart and hold still');
+                return;
+            }
             // Heading only needs attitude. Keep tracking turns if vibration
             // or missing accelerometer data prevents calibration from rest.
             this.groundCalibrationFailed = true;
@@ -396,26 +416,29 @@ export class HoverAssistant {
         }
         if (!this.inFlight && (h.calibration !== 'calibrated' || v.calibration !== 'calibrated')) {
             const percent = Math.floor(100 * Math.min(h.calibrationProgress, v.calibrationProgress) / 10) * 10;
-            this.uiManager.showTrends(null, null, `Calibrating · keep still · ${percent}%`);
+            const label = this.walkTest ? 'Walk test · calibrating' : 'Calibrating';
+            this.uiManager.showTrends(null, null, `${label} · keep still · ${percent}%`, false, this.walkTest);
             this.displayManager.setMotionTrend(null);
             return;
         }
         const available = !this.motionUnavailable;
         const horizontal = available && h.quality === 'good' ? h : null;
         const vertical = available && v.quality === 'good' ? v : null;
-        this.displayManager.setMotionTrend(Number.isFinite(this.measuredHeading) ? horizontal : null);
-        let status = `${this.inFlight ? 'In flight' : 'Motion ready'} · ${v.source}`;
-        if (!available || h.quality === 'stale' || v.quality === 'stale') {
+        this.displayManager.setMotionTrend(Number.isFinite(this.measuredHeading) ? horizontal : null,
+            this.walkTest ? WALK_SPEED_SCALE : undefined);
+        const readyLabel = this.walkTest ? 'Walk test ready' : this.inFlight ? 'In flight' : 'Motion ready';
+        let status = `${readyLabel} · ${v.source}`;
+        if (!available || h.quality === 'stale' || (!this.walkTest && v.quality === 'stale')) {
             status = 'Motion data interrupted · waiting for sensors';
         } else if (this.inFlight && h.quality === 'waiting') {
             status = 'In flight · waiting for sensors';
-        } else if (!horizontal || !vertical) {
+        } else if (!horizontal || (!this.walkTest && !vertical)) {
             status = 'Trend uncertain · checking sensor data';
         }
-        if (Number.isFinite(this.measuredHeading) && this.headingOffset === null) status += ' · Set HDG';
+        if (!this.walkTest && Number.isFinite(this.measuredHeading) && this.headingOffset === null) status += ' · Set HDG';
         if (this.groundCalibrationFailed) status = 'Ground calibration failed · ' + status;
         if (this.sampleRate !== null) status += ` · ${this.sampleRate} Hz`;
-        this.uiManager.showTrends(horizontal, vertical, status, this.inFlight);
+        this.uiManager.showTrends(horizontal, vertical, status, this.inFlight, this.walkTest);
         this.drawPosition();
     }
 
@@ -428,7 +451,7 @@ export class HoverAssistant {
     }
 
     resume() {
-        if (this.resumeMotion) this.startMotion();
+        if (this.resumeMotion) this.startMotion(null, this.walkTest);
         if (this.trackingRequested) this.startTracking();
     }
 
@@ -450,9 +473,13 @@ export class HoverAssistant {
             this.pendingHeading = null;
             if (this.cgPosition) this.cgPosition.motionTime = null;
             // A new sensor reference also invalidates velocity in the former axes.
-            this.inFlight = true;
-            this.horizontal.startInFlight();
-            this.vertical.startInFlight();
+            if (this.walkTest) {
+                this.startMotionCalibration(time);
+            } else {
+                this.inFlight = true;
+                this.horizontal.startInFlight();
+                this.vertical.startInFlight();
+            }
         }
         this.measuredHeading = heading;
         if (Number.isFinite(heading) && this.pendingHeading !== null) {
@@ -486,7 +513,7 @@ export class HoverAssistant {
     }
 
     hasGeographicHeading() {
-        return Number.isFinite(this.headingOffset) && Number.isFinite(this.measuredHeading);
+        return !this.walkTest && Number.isFinite(this.headingOffset) && Number.isFinite(this.measuredHeading);
     }
 
     updateHeadingDisplay() {

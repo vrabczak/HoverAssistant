@@ -42,6 +42,57 @@ test('horizontal acceleration starts the trend, steady travel coasts, opposing a
     }
 });
 
+test('walking calibration and detection of a gentle start each take under one second', () => {
+    for (const step of [10, 20, 40, 60, 100]) {
+        for (const offset of [0, 60, 100, 120, 180]) {
+            const sim = simulation(step);
+            sim.filter.startCalibration(sim.time, { walkTest: true });
+            const idle = t => 0.02 + 0.012 * Math.sin(2 * Math.PI * 4.5 * t);
+            const stationary = sim.run(900, t => [idle(t), 0.01]);
+            assert.equal(sim.state.calibration, 'calibrated', `${step} ms sensor interval`);
+            assert.ok(stationary.every(state => !state.active));
+            sim.run(3300 + offset, t => [idle(t), 0.01]);
+
+            const start = sim.time / 1000;
+            // Leave up to 100 ms for the app's display refresh.
+            const launch = sim.run(900, t => [idle(t) + 0.035 + 0.14 * (t - start), 0.01]);
+            const detected = launch.some(state => state.active && state.acceleration?.east >= 0.05);
+            assert.ok(detected, `gentle start at ${step} ms sensor interval with ${offset} ms offset`);
+        }
+    }
+});
+
+test('walk test detects a slow five-metre walk from rest without a GPS fix', () => {
+    for (const step of [10, 20, 40, 60]) {
+        const sim = simulation(step);
+        sim.filter.startCalibration(sim.time, { walkTest: true });
+        const atRest = () => [0.02, 0.01];
+        assert.ok(sim.run(4200, atRest).every(s => !s.active));
+        assert.equal(sim.state.calibration, 'calibrated');
+
+        const start = sim.time / 1000;
+        const speed = 0.65;
+        const ramp = 1.5;
+        const cruiseEnd = 5 / speed;
+        const end = cruiseEnd + ramp;
+        const walk = t => {
+            const elapsed = t - start;
+            const acceleration = elapsed < ramp ? speed / ramp : elapsed < cruiseEnd ? 0 : -speed / ramp;
+            const sway = Math.max(0, Math.min(1, elapsed / 0.8, (end - elapsed) / 0.8));
+            return [0.02 + acceleration + sway * 0.42 * Math.sin(2 * Math.PI * 1.4 * elapsed),
+                0.01 + sway * 0.25 * Math.cos(2 * Math.PI * 0.7 * elapsed)];
+        };
+        const startStates = sim.run(600, walk);
+        assert.ok(startStates.some(s => s.acceleration?.east > 0.25 && s.east > 0.10));
+        const cruise = sim.run(6500, walk).slice(Math.ceil(1100 / step));
+        assert.ok(cruise.every(s => s.east > 0.4 && s.speed < 0.95));
+        sim.run(Math.round(end * 1000) - 7100, walk);
+        sim.run(400, atRest);
+        assert.ok(sim.state.speed < 0.22, `${step} ms samples left ${sim.state.speed} m/s after stopping`);
+        assert.deepEqual(sim.state.acceleration, { east: 0, north: 0 });
+    }
+});
+
 test('position noise and a sustained course with quiet IMU cannot start a vector', () => {
     const sim = simulation();
     for (let i = 0; i < 30; i++) {

@@ -485,9 +485,34 @@ async function run() {
         await waitFor(async () => (await text('accuracy-status')).includes('2m'), 'GPS at final seat position');
         assert.ok((await text('gps-status')).endsWith('CG'));
         assert.equal(await text('distance-value'), '0.0 m', 'a physical quarter turn preserves the marked CG');
+
+        await evaluate('window.turnStart=null; window.fixtureYaw=0; window.accel={x:0,y:0,z:0}');
+        await send('Emulation.setGeolocationOverride');
+        await waitFor(async () => !(await text('gps-status')).includes('Connected'), 'unavailable GPS indoors');
+        await click('#motion-setup');
+        await click('#walk-test');
+        await waitFor(async () => (await text('motion-status')).includes('Walk test ready'), 'walk calibration');
+        assert.equal(await text('horizontal-label'), 'Walking speed');
+        assert.equal(await text('trend-value'), '0.0 m/s');
+        await evaluate('window.walkMotionStartedAt=performance.now(); window.accel={x:0.12,y:0,z:0}');
+        const detectionTime = await waitFor(() => evaluate(`(() => {
+            const acceleration = parseFloat(document.getElementById('acceleration-value').textContent);
+            const speed = parseFloat(document.getElementById('trend-value').textContent);
+            return acceleration >= 0.1 && speed >= 0.1 && performance.now() - walkMotionStartedAt;
+        })()`), 'gentle walking acceleration and speed without GPS');
+        assert.ok(detectionTime <= 1000, `walking readouts took ${Math.round(detectionTime)} ms`);
+        await waitFor(async () => {
+            const arrow = await velocityPaint();
+            return arrow.count > 4 && arrow.rgb[2] > arrow.rgb[0];
+        }, 'blue arrow at slow walking speed');
+        await click('#motion-setup');
+        await click('#motion-flight');
+        await waitFor(relativeLabels, 'return to aircraft motion after the walk test');
+        await delay(700);
+        assert.equal(await text('trend-value'), '—', 'walk test sensitivity does not carry into flight mode');
         assert.deepEqual(await evaluate('motionPermissions'), [true, true], 'Resume reuses granted permission');
         assert.deepEqual(exceptions, []);
-        console.log('PASS: heading, GPS home, inertial cues and a 90° turn with the tablet 4 m ahead of the CG');
+        console.log(`PASS: aircraft inertial cues, CG compensation and walking readouts without GPS in ${Math.round(detectionTime)} ms`);
     } catch (error) {
         if (evaluate && ws?.readyState === WebSocket.OPEN) {
             console.error('Page state:', await evaluate("document.body.innerText.slice(0,1000)").catch(() => 'unavailable'));

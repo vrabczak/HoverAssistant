@@ -374,7 +374,7 @@ export class DisplayManager {
         return screenVector(east, north, headingDegrees);
     }
 
-    setMotionTrend(state) {
+    setMotionTrend(state, speedScale = 10) {
         this.motionTrend = null;
         if (state?.quality !== 'good' || Boolean(state.relative) !== this.inFlightFrame ||
             (this.tracksNose && this.motionHeading === null)) return;
@@ -383,7 +383,8 @@ export class DisplayManager {
             Number.isFinite(east) && Number.isFinite(north) && (east !== 0 || north !== 0);
         const showRing = Number.isFinite(acceleration?.east) && Number.isFinite(acceleration?.north);
         if (showArrow || showRing) {
-            this.motionTrend = { east, north, speed: showArrow ? speed : 0, acceleration: showRing ? acceleration : null };
+            this.motionTrend = { east, north, speed: showArrow ? speed : 0, speedScale,
+                acceleration: showRing ? acceleration : null };
         }
     }
 
@@ -411,11 +412,11 @@ export class DisplayManager {
     }
 
     drawMotionTrend(centerX, centerY) {
-        const { east, north, speed } = this.motionTrend;
+        const { east, north, speed, speedScale } = this.motionTrend;
         const direction = this.toScreenVector(east, north, this.motionHeading ?? this.mapHeading);
         const angle = Math.atan2(direction.y, direction.x);
-        const intensity = Math.min(speed / 10, 1);
-        // Keep the head readable at hover speeds and scale the shaft up to 10 m/s.
+        const intensity = Math.min(speed / speedScale, 1);
+        // Keep the head readable even near zero speed.
         const maxTip = Math.max(0, this.compassRadius - 3);
         const minTip = Math.min(10, maxTip);
         const tip = minTip + (maxTip - minTip) * intensity;
