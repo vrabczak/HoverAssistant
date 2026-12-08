@@ -22,6 +22,7 @@ class App {
 
             // Initialize the main application
             this.hoverAssistant = new HoverAssistant();
+            await this.hoverAssistant.ready;
 
             // Setup global error handling
             this.setupErrorHandling();
@@ -347,13 +348,11 @@ document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
         console.log('App hidden - pausing GPS tracking');
         if (app?.hoverAssistant) {
-            app.hoverAssistant.stopTracking();
+            if (app.hoverAssistant.uiManager?.isInitialized) app.hoverAssistant.pause();
         }
     } else {
         console.log('App visible - resuming GPS tracking');
-        if (app?.hoverAssistant && app.hoverAssistant.markedPosition) {
-            app.hoverAssistant.startTracking();
-        }
+        app?.hoverAssistant?.resume();
     }
 });
 

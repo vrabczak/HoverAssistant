@@ -1,15 +1,15 @@
 # Helicopter Hover Assistant
 
-A single-page web application designed to assist helicopter pilots in maintaining precise hover positions using GPS positioning. The app displays a visual grid, concentric circles, and an **interactive compass** to help pilots keep their aircraft centered on a marked reference point with selectable heading orientation.
+A single-page web application that shows a helicopter’s estimated position relative to a marked hover point. A rigidly mounted phone or tablet can also show the direction and speed of recent horizontal drift and a climb or descent trend.
 
 ## Features
 
-- **GPS-based positioning** with maximum precision and refresh rate
+- **GPS positioning** with optional motion-sensor updates between fixes
 - **Interactive compass heading selection** with intuitive drag controls
 - **Day/Night theme system** with automatic detection and manual toggle
 - **Visual grid display** (1-meter scale, 5-meter range)
-- **Concentric circles** (1-meter diameter increments, 4 total + compass ring)
-- **Real-time position indicator** showing current location relative to marked position
+- **Concentric circles** at radii of 1, 2, 3 and 4 meters inside the 5-meter compass ring
+- **Aircraft-centered display** with a house showing the direction back to the marked point
 - **Heading-relative navigation** - position display rotates with selected compass heading
 - **Cardinal direction labels** (N/S/E/W) that rotate with compass orientation
 - **Offline capability** - runs as a single HTML file
@@ -31,29 +31,34 @@ A single-page web application designed to assist helicopter pilots in maintainin
 
 2. **Build for production:**
    ```bash
-   npm run Build & Run
+   npm run build
    ```
-   This creates a single HTML file at `dist/index.html`
+   Serve the contents of `dist/` over HTTPS to use the app on a mobile device.
 
 ## Usage
 
-1. **Deploy the app:** Copy the built HTML file to your mobile device
-2. **Open the app:** Launch the HTML file in your mobile browser
-3. **Grant permissions:** Allow location access when prompted
-4. **Mark reference point:** Press "Mark Position" to set your hover target
-5. **Monitor position:** Keep the orange dot centered on the display
-6. **Reset if needed:** Use "Reset" to clear the reference point
+1. Secure the device in its mount. Point the top edge of a flat screen forward, or the rear camera forward for an upright mount.
+2. Open the app over HTTPS and allow location and motion access. Tracking starts immediately, including in flight. Once a recent GPS fix is available, press **Mark Position** to set or replace the hover reference.
+3. Optional in flight: open **Set up motion**, enter the aircraft’s current **true heading**, then choose **Set heading in flight** to show the marked point on the nose-up compass. This aligns the map while retaining the current Δv estimate.
+4. If stationary on the ground, you can obtain a velocity estimate from a known rest point. Under normal vibration, open **Set up motion**, enter the aircraft’s **true heading**, choose **Calibrate on ground** and keep the mount still for four seconds.
+5. Hiding the app pauses the sensors. Returning resumes previously enabled sensors in flight mode with a fresh motion reference. **Set up motion** also lets you restart without calibration or turn the sensors off.
 
 ### Display Elements
 
-- **White crosshairs:** Marked reference position (hover target)
+- **Aircraft** stays at the center. The house represents the marked reference and moves in the direction back to it.
 - **Green grid:** 1-meter scale grid extending 5 meters in each direction
 - **Green circles:** Distance rings at 1m, 2m, 3m, and 4m radius
 - **Compass ring:** Outer 5m circle with interactive heading selection
 - **N/S/E/W labels:** Cardinal directions that rotate with selected heading
-- **HDG display:** Current heading value shown at top of compass
-- **Orange pulsing dot:** Current aircraft position (rotates with heading)
-- **Distance/Bearing:** Numerical readout of offset from target (bearing relative to true north)
+- **HDG** sets the heading shown at the top of the grid. Select **Rotate display with aircraft** during calibration for a heading-up view. Dragging the compass returns to manual rotation.
+- **Marked point** reaches the rim at 5 m and stays there along its bearing beyond that distance. The distance and bearing below the compass continue to the actual mark. During an airborne start with unknown true heading, a small north-up compass shows the house while the main compass shows motion relative to the nose.
+- **Acceleration** is the hollow circle. Its direction gives the direction of horizontal acceleration. Its distance from center grows linearly up to 2 m/s². Above that value the circle stays at the rim and the number below continues beyond the scale.
+- **Velocity** is the arrow. Above 10 m/s its tip stays at the rim and the numeric estimate continues above 10 m/s. After ground calibration the blue arrow represents estimated velocity. When starting in flight the aircraft’s initial velocity is unknown. The amber arrow shows a measured change in velocity (Δv), with the nose at the top of the display. Speed and acceleration can point in opposite directions during braking.
+- **Vertical trend** uses the bar to the right of the compass with zero at the center and endpoints at ±5 m/s. The signed number below continues beyond the scale. In flight, **Vertical Δv** also indicates a change from the starting velocity. The marker disappears and the readout shows a dash when an estimate is unavailable.
+
+GPS fixes anchor the position and can correct a calibrated horizontal estimate. An IMU impulse is required to start the velocity arrow. When an airborne change in velocity no longer has recent inertial support, the arrow disappears. Standard Safari and Chrome use inertial sensors for the vertical estimate. A native host can supply barometer readings through `navigator.barometer.watchPressure` and `clearWatch`. A sustained pressure trend can establish a vertical speed even when starting during a steady climb or descent. The status shows **IMU + baro** when pressure contributes.
+
+The app processes motion samples as the browser delivers them and uses each sample’s timestamp. The horizontal filter averages samples in blocks of about 140 ms (roughly seven block updates per second). A new velocity arrow requires a consistent acceleration across multiple blocks.
 
 ### Interactive Compass Controls
 
@@ -66,7 +71,7 @@ The compass supports intuitive drag-based heading selection:
   - **Left area**: Drag up = clockwise, down = counter-clockwise
   - **Right area**: Drag up = counter-clockwise, down = clockwise
 - **Visual feedback**: HDG label updates in real-time, N/S/E/W labels rotate
-- **Navigation**: Position dot rotates with heading for intuitive orientation
+- **Navigation**: The marked house rotates with the selected map heading while the aircraft stays centered
 
 ### Theme System (Day/Night Mode)
 
@@ -151,7 +156,7 @@ gpsManager.addEventListener('error', handleGPSError);
 
 // UI events
 uiManager.addEventListener('ui:mark', handleMarkPosition);
-uiManager.addEventListener('ui:reset', handleReset);
+uiManager.addEventListener('ui:motion-setup', handleMotionSetup);
 ```
 
 ### File Structure
@@ -179,12 +184,11 @@ The app includes comprehensive settings management for future extensibility:
 - `enableHighAccuracy`: Maximum GPS precision
 - `timeout`: Position request timeout
 - `maximumAge`: Cache duration for positions
-- `updateInterval`: Minimum time between updates
+- The device and browser determine the interval between location fixes.
 
 ### Display Settings
 - `gridSize`: Grid extent in meters
 - `circleCount`: Number of distance circles (4 inner + compass ring)
-- `dotSize`: Position indicator size
 - `compassSensitivity`: Drag sensitivity for heading selection
 - Animation and visual preferences
 
@@ -196,10 +200,7 @@ The app includes comprehensive settings management for future extensibility:
 
 ## Browser Compatibility
 
-- **Chrome/Edge:** Full support
-- **Safari:** Full support (iOS 13.4+)
-- **Firefox:** Full support
-- **Requirements:** ES6 modules, Canvas API, Geolocation API, Local Storage
+GPS positioning requires geolocation permission. Motion trends also require device orientation, gyroscope rates and linear acceleration in a secure context. GPS positioning remains available when motion access is unavailable or declined.
 
 ## Security & Privacy
 
@@ -222,6 +223,8 @@ The modular architecture supports easy addition of new features:
 - **Sound alerts:** Audio feedback for position deviations
 
 ## Development
+
+Run `npm test` locally for synthetic checks of sensor input, trend detection, position and display. Cockpit accuracy and response time require comparison with an independent reference using the intended device, mount and vibration conditions.
 
 ### Adding New Features
 
@@ -308,4 +311,4 @@ The application is deployed on GitHub Pages for easy access and testing.
 ### Development Setup
 
 1. Clone the repository
-2. Build and run the application: `npm run Build & Run`
+2. Run `npm install` and `npm run dev` for local development.

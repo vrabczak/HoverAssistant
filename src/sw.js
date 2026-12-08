@@ -34,7 +34,8 @@ self.addEventListener('activate', (event) => {
             return Promise.all(
                 cacheNames.map((cacheName) => {
                     // Keep only the static cache and current cache
-                    if (cacheName !== STATIC_CACHE_NAME && cacheName !== CACHE_NAME) {
+                    if (cacheName.startsWith('hover-assistant-') &&
+                        cacheName !== STATIC_CACHE_NAME && cacheName !== CACHE_NAME) {
                         console.log('Deleting old cache:', cacheName);
                         return caches.delete(cacheName);
                     }

@@ -5,6 +5,7 @@
   "main": "src/index.js",
   "scripts": {
     "build": "webpack --mode production",
+    "test": "node --test tests/display-motion.mjs tests/motion-estimator.mjs tests/motion-sensors.mjs tests/vertical-trend.mjs tests/position-tracking.mjs tests/vertical-gauge.mjs",
     "dev": "webpack serve --mode development",
     "serve": "webpack serve --mode production --static dist --port 8080 --host 0.0.0.0",
     "create-bookmark": "node create-data-url.js"

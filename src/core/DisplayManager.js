@@ -2,6 +2,85 @@
  * DisplayManager - Handles canvas-based visualization of grid, circles, and position
  */
 import { CompassController } from './CompassController.js';
+import { toLocalMeters } from './LocalPosition.js';
+
+const CARDINALS = [
+    ['N', 0, 1], ['E', 1, 0], ['S', 0, -1], ['W', -1, 0]
+];
+const BODY_DIRECTIONS = [
+    ['F', 0, 1], ['R', 1, 0], ['A', 0, -1], ['L', -1, 0]
+];
+
+function screenVector(east, north, headingDegrees) {
+    const heading = headingDegrees * Math.PI / 180;
+    const cos = Math.cos(heading), sin = Math.sin(heading);
+    return { x: east * cos - north * sin, y: -east * sin - north * cos };
+}
+
+function strokeSymbol(ctx, color, light, width) {
+    ctx.strokeStyle = light ? '#ffffff' : '#000000';
+    ctx.lineWidth = width + 2;
+    ctx.stroke();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.stroke();
+}
+
+function drawHome(ctx, cx, cy, radius, current, mark, heading, light) {
+    if (!current || !mark || !Number.isFinite(heading) ||
+        ![current.latitude, current.longitude, mark.latitude, mark.longitude].every(Number.isFinite)) return;
+    const { east, north } = toLocalMeters(current, mark);
+    const { x, y } = screenVector(east, north, heading);
+    const size = Math.min(15, Math.max(7.5, 0.09 * radius));
+    const range = Math.max(0, radius - size - 3.5);
+    const scale = range / Math.max(5, Math.hypot(east, north));
+    const hx = cx + x * scale, hy = cy + y * scale;
+    // The outlined house stays open around the aircraft and acceleration symbol
+    // when all three occupy the same position. The roof peak defines its extent.
+    ctx.beginPath();
+    ctx.moveTo(hx, hy - size);
+    ctx.lineTo(hx + size * 0.83, hy - size * 0.16);
+    ctx.lineTo(hx + size * 0.70, hy - size * 0.16);
+    ctx.lineTo(hx + size * 0.70, hy + size * 0.68);
+    ctx.lineTo(hx - size * 0.70, hy + size * 0.68);
+    ctx.lineTo(hx - size * 0.70, hy - size * 0.16);
+    ctx.lineTo(hx - size * 0.83, hy - size * 0.16);
+    ctx.closePath();
+    strokeSymbol(ctx, light ? '#386100' : '#b2ec92', light, 1.8);
+}
+
+function drawAircraft(ctx, cx, cy, radius, light, rotorOnly = false) {
+    const size = Math.min(8, Math.max(3, radius * 0.05));
+    const color = light ? '#252c35' : '#ffffff';
+    ctx.beginPath();
+    if (rotorOnly) {
+        // A rotor seen from above identifies the aircraft without implying a nose heading.
+        ctx.moveTo(cx - size, cy - size);
+        ctx.lineTo(cx + size, cy + size);
+        ctx.moveTo(cx + size, cy - size);
+        ctx.lineTo(cx - size, cy + size);
+    } else {
+        ctx.moveTo(cx - size, cy - size * 0.23);
+        ctx.lineTo(cx + size, cy - size * 0.23);
+        ctx.moveTo(cx, cy + size * 0.2);
+        ctx.lineTo(cx, cy + size);
+        ctx.moveTo(cx - size * 0.36, cy + size * 0.84);
+        ctx.lineTo(cx + size * 0.36, cy + size * 0.84);
+    }
+    strokeSymbol(ctx, color, light, 1.6);
+    ctx.beginPath();
+    ctx.ellipse(cx, cy - (rotorOnly ? 0 : size * 0.2), size * 0.26,
+        size * (rotorOnly ? 0.26 : 0.50), 0, 0, 2 * Math.PI);
+    ctx.fillStyle = color;
+    ctx.fill();
+}
+
+// North-up inset. GPS supplies the direction to the marked point even when
+// the phone cannot supply a geographic heading for the main nose-up compass.
+export function drawHomeReference(ctx, cx, cy, radius, current, mark, heading = 0, { light = false } = {}) {
+    drawHome(ctx, cx, cy, radius, current, mark, heading, light);
+    drawAircraft(ctx, cx, cy, radius, light, true);
+}
 
 export class DisplayManager {
     constructor() {
@@ -9,6 +88,12 @@ export class DisplayManager {
         this.ctx = null;
         this.markedPosition = null;
         this.currentPosition = null;
+        this.motionTrend = null;
+        this.inFlightFrame = false;
+        this.localHeading = null;
+        this.trueNoseHeading = null;
+        this.light = false;
+        this.handleResize = this.handleResize.bind(this);
 
         // Display settings - will be updated based on theme
         this.settings = {
@@ -16,10 +101,11 @@ export class DisplayManager {
             gridScale: 1, // 1 meter per unit
             circleCount: 5, // 5 circles
             circleScale: 1, // 1 meter diameter increments
-            dotSize: 8,
             gridColor: '#333',
             circleColor: '#4CAF50',
-            dotColor: '#FF5722',
+            trendColor: '#78eaff',
+            relativeColor: '#ffb84d',
+            accelerationColor: '#f8a5e6',
             centerColor: '#FFF',
             backgroundColor: '#000',
             compassColor: '#4CAF50',
@@ -48,7 +134,19 @@ export class DisplayManager {
             }
 
             this.ctx = this.canvas.getContext('2d');
+            this.verticalGauge = document.getElementById('vertical-gauge');
+            this.homeInset = document.getElementById('home-inset');
+            this.insetCanvas = document.getElementById('home-inset-canvas');
+            this.insetCtx = this.insetCanvas?.getContext('2d');
             this.setupCanvas();
+            window.addEventListener('resize', this.handleResize);
+            if (typeof ResizeObserver !== 'undefined') {
+                this.slotObserver = new ResizeObserver(this.handleResize);
+                this.slotObserver.observe(this.canvas.parentElement);
+            }
+            this.compassController = new CompassController(this.canvas, (rotationDelta) => {
+                this.onHeadingChange(rotationDelta);
+            });
             this.updateThemeColors(); // Set initial theme colors
             this.updateHeadingDisplay(); // Initialize heading display
             this.startAnimation();
@@ -66,6 +164,7 @@ export class DisplayManager {
      */
     updateThemeColors() {
         const isLightTheme = document.documentElement.classList.contains('light-theme');
+        this.light = isLightTheme;
 
         if (isLightTheme) {
             // Light theme colors for day operations
@@ -73,14 +172,18 @@ export class DisplayManager {
             this.settings.gridColor = '#ddd';
             this.settings.circleColor = '#2E7D32';
             this.settings.centerColor = '#333';
-            this.settings.dotColor = '#d32f2f';
+            this.settings.trendColor = '#005b80';
+            this.settings.relativeColor = '#884600';
+            this.settings.accelerationColor = '#87276e';
         } else {
             // Dark theme colors for night operations
             this.settings.backgroundColor = '#000';
             this.settings.gridColor = '#333';
             this.settings.circleColor = '#4CAF50';
             this.settings.centerColor = '#FFF';
-            this.settings.dotColor = '#FF5722';
+            this.settings.trendColor = '#78eaff';
+            this.settings.relativeColor = '#ffb84d';
+            this.settings.accelerationColor = '#f8a5e6';
         }
     }
 
@@ -103,9 +206,12 @@ export class DisplayManager {
         const rect = container.getBoundingClientRect();
 
         // Calculate the size for a square canvas that fits within the container
-        const availableWidth = rect.width;
+        const availableWidth = rect.width - (this.verticalGauge?.offsetWidth ?? 0);
         const availableHeight = rect.height;
-        const canvasSize = Math.min(availableWidth, availableHeight);
+        const canvasSize = Math.max(0, Math.floor(Math.min(availableWidth, availableHeight)));
+        if (canvasSize === this.canvasSize) return;
+        this.canvasSize = canvasSize;
+        if (this.verticalGauge) this.verticalGauge.style.height = `${canvasSize}px`;
 
         // Set canvas size to be square
         this.canvas.width = canvasSize;
@@ -116,21 +222,13 @@ export class DisplayManager {
         this.canvas.style.height = `${canvasSize}px`;
 
         // Calculate pixels per meter based on canvas size
-        const minDimension = canvasSize;
-        this.pixelsPerMeter = (minDimension * 0.9) / (this.settings.gridSize * 2);
+        const rimMargin = Math.min(24, Math.max(14, canvasSize * 0.075));
+        this.pixelsPerMeter = Math.max(0, canvasSize / 2 - rimMargin) / this.settings.gridSize;
 
         // Setup canvas properties
         this.ctx.imageSmoothingEnabled = true;
         this.ctx.lineCap = 'round';
         this.ctx.lineJoin = 'round';
-
-        // Handle resize
-        window.addEventListener('resize', this.handleResize.bind(this));
-
-        // Initialize compass controller
-        this.compassController = new CompassController(this.canvas, (rotationDelta) => {
-            this.onHeadingChange(rotationDelta);
-        });
     }
 
     /**
@@ -139,6 +237,7 @@ export class DisplayManager {
     handleResize() {
         if (this.canvas) {
             this.setupCanvas();
+            this.compassController?.updateCenter();
         }
     }
 
@@ -174,19 +273,35 @@ export class DisplayManager {
         const centerX = this.canvas.width / 2;
         const centerY = this.canvas.height / 2;
 
-        // Always draw grid and compass for testing
         this.drawGrid(centerX, centerY);
         this.drawCircles(centerX, centerY);
-        this.drawCenterPoint(centerX, centerY);
+        if (this.motionTrend?.speed > 0) this.drawMotionTrend(centerX, centerY);
+        const mapHeading = this.inFlightFrame ? this.trueNoseHeading : this.selectedHeading;
+        drawHome(this.ctx, centerX, centerY, this.compassRadius, this.currentPosition, this.markedPosition,
+            mapHeading, this.light);
+        if (this.motionTrend?.acceleration) this.drawAcceleration(centerX, centerY);
+        drawAircraft(this.ctx, centerX, centerY, this.compassRadius, this.light, !this.inFlightFrame);
+        this.drawInset();
+    }
 
-        // Draw position dot only if we have both marked and current positions
-        if (this.markedPosition && this.currentPosition) {
-            this.drawPositionDot(centerX, centerY);
-        }
-
-        // Show instructions if no position is marked
-        if (!this.markedPosition) {
-            this.drawInstructions();
+    drawInset() {
+        if (!this.homeInset || !this.insetCtx) return;
+        const visible = Boolean(this.inFlightFrame && this.trueNoseHeading === null &&
+            this.currentPosition && this.markedPosition);
+        this.homeInset.hidden = !visible;
+        if (visible) {
+            const cx = this.insetCanvas.width / 2, cy = this.insetCanvas.height / 2;
+            const r = Math.min(cx, cy) - 2;
+            const ctx = this.insetCtx;
+            ctx.clearRect(0, 0, this.insetCanvas.width, this.insetCanvas.height);
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.strokeStyle = this.settings.circleColor;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.arc(cx, cy, r, 0, 2 * Math.PI);
+            ctx.stroke();
+            drawHomeReference(ctx, cx, cy, r, this.currentPosition, this.markedPosition, 0, { light: this.light });
         }
     }
 
@@ -242,7 +357,7 @@ export class DisplayManager {
             this.ctx.fillStyle = this.settings.circleColor;
             this.ctx.font = '12px Arial';
             this.ctx.textAlign = 'center';
-            this.ctx.fillText(`${i}m`, centerX, centerY - radius - 5);
+            if (!this.motionTrend && !this.inFlightFrame) this.ctx.fillText(`${i}m`, centerX, centerY - radius - 5);
         }
 
         this.ctx.globalAlpha = 1;
@@ -252,88 +367,83 @@ export class DisplayManager {
         this.drawCompassRing(centerX, centerY);
     }
 
-    /**
-     * Draw center point (marked position)
-     */
-    drawCenterPoint(centerX, centerY) {
-        this.ctx.fillStyle = this.settings.centerColor;
-        this.ctx.beginPath();
-        this.ctx.arc(centerX, centerY, 4, 0, 2 * Math.PI);
-        this.ctx.fill();
-
-        // Draw crosshairs
-        this.ctx.strokeStyle = this.settings.centerColor;
-        this.ctx.lineWidth = 2;
-        this.ctx.beginPath();
-        this.ctx.moveTo(centerX - 10, centerY);
-        this.ctx.lineTo(centerX + 10, centerY);
-        this.ctx.moveTo(centerX, centerY - 10);
-        this.ctx.lineTo(centerX, centerY + 10);
-        this.ctx.stroke();
+    toScreenVector(east, north, headingDegrees = this.selectedHeading) {
+        return screenVector(east, north, headingDegrees);
     }
 
-    /**
-     * Draw current position dot
-     */
-    drawPositionDot(centerX, centerY) {
-        if (!this.markedPosition || !this.currentPosition) return;
-
-        // Use Haversine-based coordinate conversion for improved accuracy
-        const localCoords = this.gpsToLocalCoordinates(this.markedPosition, this.currentPosition);
-
-        // Apply coordinate system transformation: East=X, North=Y
-        let offsetX = localCoords.x;  // East offset in meters
-        let offsetY = localCoords.y;  // North offset in meters
-
-        // Rotate coordinates based on selected heading (negative to rotate world opposite to compass)
-        const headingRad = -this.selectedHeading * Math.PI / 180; // Convert to radians and invert
-        const rotatedX = offsetX * Math.cos(headingRad) - offsetY * Math.sin(headingRad);
-        const rotatedY = offsetX * Math.sin(headingRad) + offsetY * Math.cos(headingRad);
-
-        // Convert to pixels (note: canvas Y increases downward, so we negate Y)
-        const pixelX = centerX + (rotatedX * this.pixelsPerMeter);
-        const pixelY = centerY - (rotatedY * this.pixelsPerMeter); // Negative for canvas coordinate system
-
-        // Draw position dot with pulsing effect
-        const time = Date.now() * 0.003;
-        const pulseSize = this.settings.dotSize + Math.sin(time) * 2;
-
-        // Get color based on GPS accuracy
-        const dotColor = this.currentPosition.accuracy ?
-            this.getAccuracyColor(this.currentPosition.accuracy) :
-            this.settings.dotColor;
-
-        // Draw outer glow
-        this.ctx.shadowColor = dotColor;
-        this.ctx.shadowBlur = 15;
-        this.ctx.fillStyle = dotColor;
-        this.ctx.beginPath();
-        this.ctx.arc(pixelX, pixelY, pulseSize, 0, 2 * Math.PI);
-        this.ctx.fill();
-
-        // Reset shadow
-        this.ctx.shadowBlur = 0;
-
-        // Draw inner dot
-        this.ctx.fillStyle = '#FFF';
-        this.ctx.beginPath();
-        this.ctx.arc(pixelX, pixelY, pulseSize * 0.4, 0, 2 * Math.PI);
-        this.ctx.fill();
+    setMotionTrend(state) {
+        this.motionTrend = null;
+        if (state?.quality !== 'good' || Boolean(state.relative) !== this.inFlightFrame ||
+            (this.inFlightFrame && this.localHeading === null)) return;
+        const { east, north, speed, acceleration } = state;
+        const showArrow = state.active && state.observed !== false && Number.isFinite(speed) && speed > 0 &&
+            Number.isFinite(east) && Number.isFinite(north) && (east !== 0 || north !== 0);
+        const showRing = Number.isFinite(acceleration?.east) && Number.isFinite(acceleration?.north);
+        if (showArrow || showRing) {
+            this.motionTrend = { east, north, speed: showArrow ? speed : 0, acceleration: showRing ? acceleration : null };
+        }
     }
 
-    /**
-     * Draw instructions when no position is marked
-     */
-    drawInstructions() {
-        this.ctx.fillStyle = '#666';
-        this.ctx.font = '18px Arial';
-        this.ctx.textAlign = 'center';
-        this.ctx.fillText(
-            'Press "Mark Position" to set reference point',
-            this.canvas.width / 2,
-            this.canvas.height / 2
-        );
+    setInFlightFrame(enabled, heading = null, trueNoseHeading = null) {
+        const changed = this.inFlightFrame !== enabled;
+        const previousTrue = this.trueNoseHeading;
+        this.inFlightFrame = enabled;
+        this.localHeading = enabled && Number.isFinite(heading) ? heading : null;
+        this.trueNoseHeading = enabled && Number.isFinite(trueNoseHeading) ? trueNoseHeading : null;
+        if (changed || (enabled && this.localHeading === null)) {
+            this.motionTrend = null;
+        }
+        if (changed || previousTrue !== this.trueNoseHeading) this.updateHeadingDisplay();
     }
+
+    drawMotionTrend(centerX, centerY) {
+        const { east, north, speed } = this.motionTrend;
+        const direction = this.toScreenVector(east, north, this.inFlightFrame ? this.localHeading : this.selectedHeading);
+        const angle = Math.atan2(direction.y, direction.x);
+        const intensity = Math.min(speed / 10, 1);
+        // Keep the head readable at hover speeds and scale the shaft up to 10 m/s.
+        const maxTip = Math.max(0, this.compassRadius - 3);
+        const minTip = Math.min(10, maxTip);
+        const tip = minTip + (maxTip - minTip) * intensity;
+        const head = Math.min(tip * 0.7, 7 + 4 * intensity);
+        const shaft = Math.max(1.5, head * 0.22);
+        const ctx = this.ctx;
+        ctx.save();
+        ctx.translate(centerX, centerY);
+        ctx.rotate(angle);
+        ctx.beginPath();
+        ctx.moveTo(0, -shaft);
+        ctx.lineTo(tip - head, -shaft);
+        ctx.lineTo(tip - head, -head * 0.65);
+        ctx.lineTo(tip, 0);
+        ctx.lineTo(tip - head, head * 0.65);
+        ctx.lineTo(tip - head, shaft);
+        ctx.lineTo(0, shaft);
+        ctx.closePath();
+        ctx.strokeStyle = this.settings.backgroundColor;
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+        ctx.fillStyle = this.inFlightFrame ? this.settings.relativeColor : this.settings.trendColor;
+        ctx.fill();
+        ctx.restore();
+    }
+
+    drawAcceleration(centerX, centerY) {
+        const { east, north } = this.motionTrend.acceleration;
+        const vector = this.toScreenVector(east, north, this.inFlightFrame ? this.localHeading : this.selectedHeading);
+        const radius = Math.max(4, Math.min(8, this.compassRadius * 0.045));
+        const scale = Math.max(0, this.compassRadius - radius - 4) / Math.max(2, Math.hypot(east, north));
+        const ctx = this.ctx;
+        ctx.beginPath();
+        ctx.arc(centerX + vector.x * scale, centerY + vector.y * scale, radius, 0, 2 * Math.PI);
+        ctx.lineWidth = 5;
+        ctx.strokeStyle = this.settings.backgroundColor;
+        ctx.stroke();
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = this.settings.accelerationColor;
+        ctx.stroke();
+    }
+
 
     /**
      * Draw compass ring
@@ -350,49 +460,28 @@ export class DisplayManager {
         this.ctx.fillStyle = '#FFFFFF'; // Force white for visibility
         this.ctx.strokeStyle = '#000000'; // Black outline for contrast
         this.ctx.lineWidth = 3;
-        this.ctx.font = 'bold 20px Arial';
+        const fontSize = Math.max(9, Math.min(20, Math.round(this.canvas.width * 0.05)));
+        this.ctx.font = `bold ${fontSize}px Arial`;
         this.ctx.textAlign = 'center';
         this.ctx.textBaseline = 'middle';
 
-        const labelRadius = this.compassRadius + 12;
+        const labelRadius = this.compassRadius + Math.ceil(fontSize / 2) + 2;
 
-        // Calculate positions for N/S/E/W based on current heading
-        // North is at (selectedHeading - 90) degrees from screen coordinates
-        const headingOffset = -this.selectedHeading * Math.PI / 180; // Convert to radians and invert
-
-        // North position (always points to true north relative to heading)
-        const northAngle = headingOffset - Math.PI / 2; // -90 degrees from heading
-        const northX = centerX + Math.cos(northAngle) * labelRadius;
-        const northY = centerY + Math.sin(northAngle) * labelRadius;
-        this.ctx.strokeText('N', northX, northY);
-        this.ctx.fillText('N', northX, northY);
-
-        // South position (opposite of north)
-        const southAngle = northAngle + Math.PI; // +180 degrees from north
-        const southX = centerX + Math.cos(southAngle) * labelRadius;
-        const southY = centerY + Math.sin(southAngle) * labelRadius;
-        this.ctx.strokeText('S', southX, southY);
-        this.ctx.fillText('S', southX, southY);
-
-        // East position (90 degrees clockwise from north)
-        const eastAngle = northAngle + Math.PI / 2; // +90 degrees from north
-        const eastX = centerX + Math.cos(eastAngle) * labelRadius;
-        const eastY = centerY + Math.sin(eastAngle) * labelRadius;
-        this.ctx.strokeText('E', eastX, eastY);
-        this.ctx.fillText('E', eastX, eastY);
-
-        // West position (90 degrees counter-clockwise from north)
-        const westAngle = northAngle - Math.PI / 2; // -90 degrees from north
-        const westX = centerX + Math.cos(westAngle) * labelRadius;
-        const westY = centerY + Math.sin(westAngle) * labelRadius;
-        this.ctx.strokeText('W', westX, westY);
-        this.ctx.fillText('W', westX, westY);
+        for (const [label, east, north] of (this.inFlightFrame ? BODY_DIRECTIONS : CARDINALS)) {
+            const vector = this.toScreenVector(east, north, this.inFlightFrame ? 0 : this.selectedHeading);
+            const x = centerX + vector.x * labelRadius;
+            const y = centerY + vector.y * labelRadius;
+            this.ctx.strokeText(label, x, y);
+            this.ctx.fillText(label, x, y);
+        }
     }
 
     /**
      * Handle heading change from compass controller
      */
     onHeadingChange(rotationDelta) {
+        if (this.inFlightFrame) return;
+        this.onManualHeadingChange?.();
         this.selectedHeading = (this.selectedHeading + rotationDelta + 360) % 360;
         this.updateHeadingDisplay();
     }
@@ -403,7 +492,8 @@ export class DisplayManager {
     updateHeadingDisplay() {
         const headingElement = document.getElementById('heading-value');
         if (headingElement) {
-            headingElement.textContent = `${Math.round(this.selectedHeading)}°`;
+            const heading = this.inFlightFrame ? this.trueNoseHeading : this.selectedHeading;
+            headingElement.textContent = Number.isFinite(heading) ? `${(Math.round(heading) % 360 + 360) % 360}°` : '—';
         }
     }
 
@@ -427,6 +517,8 @@ export class DisplayManager {
      */
     setMarkedPosition(position) {
         this.markedPosition = position;
+        this.currentPosition = position;
+        if (this.isInitialized) this.draw();
         console.log('Display: Marked position set', position);
     }
 
@@ -566,37 +658,11 @@ export class DisplayManager {
      * @returns {Object} Local coordinates {x: eastOffset, y: northOffset} in meters
      */
     gpsToLocalCoordinates(referencePos, currentPos) {
-        // Use WGS84 parameters for higher accuracy
-        const a = 6378137.0; // WGS84 semi-major axis (equatorial radius)
-        const f = 1.0 / 298.257223563; // WGS84 flattening
-        const e2 = 2.0 * f - f * f; // First eccentricity squared
-
-        // Convert to radians with explicit precision
-        const φ0 = referencePos.latitude * (Math.PI / 180.0); // Reference latitude
-        const λ0 = referencePos.longitude * (Math.PI / 180.0); // Reference longitude
-        const φ = currentPos.latitude * (Math.PI / 180.0); // Current latitude
-        const λ = currentPos.longitude * (Math.PI / 180.0); // Current longitude
-
-        // Calculate differences
-        const Δφ = φ - φ0;
-        const Δλ = λ - λ0;
-
-        // For very small distances (< 100m), use simplified local tangent plane
-        if (Math.abs(Δφ) < 0.001 && Math.abs(Δλ) < 0.001) {
-            // Radius of curvature in the meridian
-            const M = a * (1.0 - e2) / Math.pow(1.0 - e2 * Math.sin(φ0) * Math.sin(φ0), 1.5);
-
-            // Radius of curvature in the prime vertical
-            const N = a / Math.sqrt(1.0 - e2 * Math.sin(φ0) * Math.sin(φ0));
-
-            // Local tangent plane coordinates
-            const northOffset = M * Δφ;
-            const eastOffset = N * Math.cos(φ0) * Δλ;
-
-            return {
-                x: eastOffset,  // East is positive X
-                y: northOffset // North is positive Y
-            };
+        const deltaLatitude = currentPos.latitude - referencePos.latitude;
+        const deltaLongitude = ((currentPos.longitude - referencePos.longitude + 540) % 360) - 180;
+        if (Math.abs(deltaLatitude) < 0.05 && Math.abs(deltaLongitude) < 0.05) {
+            const { east, north } = toLocalMeters(referencePos, currentPos);
+            return { x: east, y: north };
         }
 
         // For larger distances, fall back to Haversine-based calculation
@@ -605,7 +671,7 @@ export class DisplayManager {
             referencePos.latitude, referencePos.longitude,
             referencePos.latitude, currentPos.longitude
         );
-        const eastOffset = currentPos.longitude > referencePos.longitude ? eastDistance : -eastDistance;
+        const eastOffset = deltaLongitude >= 0 ? eastDistance : -eastDistance;
 
         // Calculate North offset using Haversine
         const northDistance = this.haversineDistance(
@@ -625,6 +691,7 @@ export class DisplayManager {
      */
     destroy() {
         this.stopAnimation();
+        this.slotObserver?.disconnect();
 
         if (this.compassController) {
             this.compassController.destroy();
@@ -632,11 +699,13 @@ export class DisplayManager {
         }
 
         if (this.canvas) {
-            window.removeEventListener('resize', this.handleResize.bind(this));
+            window.removeEventListener('resize', this.handleResize);
         }
 
         this.canvas = null;
         this.ctx = null;
+        if (this.homeInset) this.homeInset.hidden = true;
+        this.insetCanvas = this.insetCtx = this.homeInset = null;
         this.isInitialized = false;
 
         console.log('DisplayManager destroyed');

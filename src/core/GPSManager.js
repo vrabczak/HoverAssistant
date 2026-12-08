@@ -11,6 +11,8 @@ export class GPSManager {
         };
         
         this.watchId = null;
+        this.generation = 0;
+        this.starting = false;
         this.isTracking = false;
         this.lastPosition = null;
         this.eventTarget = new EventTarget();
@@ -68,33 +70,37 @@ export class GPSManager {
             throw new Error('Geolocation is not supported');
         }
 
-        if (this.isTracking) {
-            console.warn('GPS tracking is already active');
-            return;
-        }
+        if (this.isTracking || this.starting) return;
+        this.starting = true;
+        const generation = ++this.generation;
 
         try {
             // Request permission first
             const permissionResult = await this.requestPermission();
+            if (generation !== this.generation) return;
             if (!permissionResult.granted) {
                 throw new Error(permissionResult.error || 'Location permission denied');
             }
 
             // Start watching position
             this.watchId = navigator.geolocation.watchPosition(
-                this.onPositionSuccess,
-                this.onPositionError,
+                position => { if (generation === this.generation) this.onPositionSuccess(position); },
+                error => { if (generation === this.generation) this.onPositionError(error); },
                 this.settings
             );
 
             this.isTracking = true;
             this.emit('connected', { accuracy: permissionResult.position?.accuracy });
+            this.lastPosition = permissionResult.position;
+            this.emit('position', this.lastPosition);
             
             console.log('GPS tracking started with settings:', this.settings);
         } catch (error) {
+            if (generation !== this.generation) return;
             console.error('Failed to start GPS tracking:', error);
-            this.emit('error', error);
             throw error;
+        } finally {
+            if (generation === this.generation) this.starting = false;
         }
     }
 
@@ -102,6 +108,9 @@ export class GPSManager {
      * Stop GPS tracking
      */
     stop() {
+        this.generation++;
+        this.starting = false;
+        this.lastPosition = null;
         if (this.watchId !== null) {
             navigator.geolocation.clearWatch(this.watchId);
             this.watchId = null;
@@ -119,7 +128,6 @@ export class GPSManager {
         const parsedPosition = this.parsePosition(position);
         this.lastPosition = parsedPosition;
         
-        console.log('GPS position update:', parsedPosition);
         this.emit('position', parsedPosition);
     }
 
@@ -170,7 +178,7 @@ export class GPSManager {
         // If tracking is active, restart with new settings
         if (this.isTracking) {
             this.stop();
-            setTimeout(() => this.start(), 100);
+            this.start().catch(error => this.emit('error', error));
         }
         
         console.log('GPS settings updated:', this.settings);

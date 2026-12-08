@@ -32,14 +32,40 @@
                         <span class="button-icon">📍</span>
                         <span class="button-text">Mark Position</span>
                     </button>
+                    <button id="motion-setup" class="secondary-button" type="button">Set up motion</button>
                     <button id="theme-toggle" class="theme-toggle" title="Toggle Day/Night Mode">
                         <span class="theme-icon">🌙</span>
                     </button>
                 </div>
 
                 <div class="display-container">
-                    <canvas id="hover-display" class="hover-canvas"></canvas>
+                    <div class="canvas-slot">
+                        <canvas id="hover-display" class="hover-canvas"></canvas>
+                        <aside id="vertical-gauge" class="vertical-gauge" data-available="false" aria-hidden="true">
+                            <div class="vertical-scale">
+                                <div class="vertical-rail">
+                                    <div class="vertical-fill"></div>
+                                    <div id="vertical-marker"></div>
+                                </div>
+                                <div class="vertical-ticks">
+                                    <span>+5</span><span>+4</span><span>+3</span><span>+2</span><span>+1</span>
+                                    <span id="vertical-zero">0</span>
+                                    <span>−1</span><span>−2</span><span>−3</span><span>−4</span><span>−5</span>
+                                </div>
+                            </div>
+                        </aside>
+                    </div>
+                    <div id="motion-readout" class="motion-readout" aria-label="Sensor trends">
+                        <div title="The hollow circle reaches the rim at 2 m/s²"><span class="coord-label acceleration-label">Acceleration</span><strong id="acceleration-value">—</strong></div>
+                        <div><span class="coord-label" id="horizontal-label">Horizontal speed</span><strong id="trend-value">—</strong></div>
+                        <div><span class="coord-label" id="vertical-label">Vertical trend</span><strong id="vertical-value">—</strong></div>
+                    </div>
+                    <div id="motion-status" class="motion-status" role="status">Motion sensors off</div>
                     <div class="coordinates-display">
+                        <div class="home-inset" id="home-inset" hidden>
+                            <span class="coord-label">Home · N ↑</span>
+                            <canvas id="home-inset-canvas" width="64" height="64" aria-label="Marked point relative to the aircraft, north up"></canvas>
+                        </div>
                         <div class="coord-item">
                             <span class="coord-label">Distance:</span>
                             <span id="distance-value" class="coord-value">--</span>
@@ -56,10 +82,29 @@
                 </div>
             </main>
 
+            <div id="motion-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="motion-title">
+                <form id="motion-form" class="modal-content">
+                    <h2 id="motion-title">Motion setup</h2>
+                    <p>Secure the device with its top edge forward if flat, or its rear camera forward if upright. Start in flight to show changes in velocity (Δv).</p>
+                    <button id="motion-flight" class="primary-button" type="button">Start without calibration</button>
+                    <p class="ground-instructions">Enter the current true heading to put the marked point on the nose-up compass. For ground calibration, remain stationary for four seconds under normal vibration.</p>
+                    <label class="heading-input">Aircraft heading (° true)
+                        <input id="calibration-heading" type="number" inputmode="decimal" min="0" max="360" step="any" required>
+                    </label>
+                    <label class="heading-input"><input type="checkbox" id="follow-heading"> Rotate display with aircraft</label>
+                    <div class="modal-buttons">
+                        <button id="motion-align" class="secondary-button" type="button" hidden>Set heading in flight</button>
+                        <button class="primary-button" type="submit">Calibrate on ground</button>
+                        <button id="motion-cancel" class="secondary-button" type="button">Cancel</button>
+                        <button id="motion-off" class="secondary-button" type="button" hidden>Turn sensors off</button>
+                    </div>
+                </form>
+            </div>
+
             <div id="permission-modal" class="modal hidden">
                 <div class="modal-content">
-                    <h2>Location Permission Required</h2>
-                    <p>This app needs access to your device's location to provide hover assistance.</p>
+                    <h2>Enable hover tracking</h2>
+                    <p>Allow location and motion access to start, including in flight. Secure the phone with the screen’s top edge forward if flat, or the rear camera forward if upright.</p>
                     <div class="modal-buttons">
                         <button id="grant-permission" class="primary-button">Grant Permission</button>
                         <button id="deny-permission" class="secondary-button">Cancel</button>

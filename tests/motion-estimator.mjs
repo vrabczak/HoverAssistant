@@ -1,0 +1,263 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { MotionEstimator } from '../src/core/MotionEstimator.js';
+
+function simulation(step = 20) {
+    const filter = new MotionEstimator();
+    let time = 0;
+    return {
+        filter,
+        get time() { return time; },
+        get state() { return filter.getState(time); },
+        run(duration, signal = () => [0, 0]) {
+            const end = time + duration;
+            const states = [];
+            while (time < end) {
+                time = Math.min(end, time + step);
+                const [east, north, rotationRate = 0] = signal(time / 1000);
+                states.push(filter.updateMotion({ timestamp: time, east, north, rotationRate }));
+            }
+            return states;
+        },
+        fix(east, north, accuracy = 0.3) {
+            return filter.updatePosition({ timestamp: time, east, north, accuracy });
+        }
+    };
+}
+
+test('horizontal acceleration starts the trend, steady travel coasts, opposing acceleration arrests it', () => {
+    for (const step of [10, 20, 40]) {
+        const sim = simulation(step);
+        sim.run(1120);
+        sim.run(1400, () => [0.6, 0.8]);
+        assert.ok(sim.state.active);
+        assert.ok(Math.abs(sim.state.speed - 1.4) < 0.2);
+        assert.ok(Math.abs(sim.state.east / sim.state.north - 0.75) < 0.001);
+        const speed = sim.state.speed;
+        sim.run(1400);
+        assert.ok(Math.abs(sim.state.speed - speed) < 0.15);
+        sim.run(1400, () => [-0.6, -0.8]);
+        sim.run(500);
+        assert.equal(sim.state.active, false);
+    }
+});
+
+test('position noise and a sustained course with quiet IMU cannot start a vector', () => {
+    const sim = simulation();
+    for (let i = 0; i < 30; i++) {
+        sim.run(1000);
+        const state = sim.fix(i * 4 + Math.sin(i), Math.cos(i));
+        assert.equal(state.active, false);
+        assert.equal(state.speed, 0);
+    }
+});
+
+test('position corrections never rotate a vector and cannot sustain it indefinitely', () => {
+    const sim = simulation();
+    sim.run(840);
+    sim.run(1400, () => [1, 0]);
+    for (let i = 0; i < 15; i++) {
+        sim.run(1000);
+        sim.fix(i * 1.4, i < 3 ? 5 : 0);
+        assert.equal(sim.state.north, 0);
+    }
+    assert.equal(sim.state.active, false);
+});
+
+test('GPS can constrain excessive speed, wrong-direction fixes cannot turn the arrow', () => {
+    const sim = simulation();
+    sim.run(840);
+    sim.run(1400, () => [1, 0]);
+    sim.fix(0, 0, 0.1);
+    sim.run(3000);
+    const before = sim.state.speed;
+    sim.fix(0, 20, 0.1);
+    assert.ok(sim.state.speed < before && sim.state.east > 0);
+    assert.equal(sim.state.north, 0);
+});
+
+test('short impulses and normal rotor-like oscillation do not trigger the trend', () => {
+    const sim = simulation();
+    sim.run(1000);
+    const bump = sim.run(60, () => [3, 0]);
+    const vibration = sim.run(6000, t => [1.1 * Math.sin(2 * Math.PI * 4.5 * t),
+        0.6 * Math.cos(2 * Math.PI * 9 * t)]);
+    assert.ok([...bump, ...vibration].every(s => !s.active));
+    sim.run(20, () => [18, 0]);
+    assert.equal(sim.state.quality, 'uncertain');
+});
+
+test('severe vibration discards an existing trend; turns alone provide no translation', () => {
+    const sim = simulation();
+    sim.run(1000, () => [1, 0]);
+    assert.ok(sim.state.active);
+    sim.run(1000, t => [5 * Math.sin(2 * Math.PI * 7 * t), 0]);
+    assert.equal(sim.state.quality, 'uncertain');
+    assert.equal(sim.state.active, false);
+    sim.run(2000, () => [0, 0, 40]);
+    assert.equal(sim.state.active, false);
+});
+
+test('calibration measures earth-axis bias and rotor noise and survives resetting the trend', () => {
+    const sim = simulation();
+    const resting = t => [0.2 + 0.5 * Math.sin(t * 2 * Math.PI * 9), 0.04];
+    sim.filter.startCalibration(sim.time);
+    sim.run(1700, resting);
+    assert.equal(sim.state.quality, 'calibrating');
+    assert.ok(sim.state.calibrationProgress > 0.4 && sim.state.calibrationProgress < 0.6);
+    sim.run(2300, resting);
+    assert.equal(sim.state.calibration, 'calibrated');
+    sim.filter.reset();
+    const states = sim.run(3500, resting);
+    assert.ok(states.every(s => !s.active));
+    assert.equal(sim.state.calibration, 'calibrated');
+    sim.run(2000, t => [resting(t)[0], 0.8]);
+    assert.ok(sim.state.north > 1.2 && Math.abs(sim.state.east) < 0.15);
+});
+
+test('moving during a requested calibration and an incomplete stream report failure', () => {
+    const sim = simulation();
+    sim.filter.startCalibration(sim.time);
+    sim.run(4200, () => [0.6, 0]);
+    assert.equal(sim.state.calibration, 'failed');
+    sim.filter.startCalibration(sim.time);
+    sim.run(500, () => [0, 0, 45]);
+    assert.equal(sim.state.calibration, 'failed');
+    sim.filter.startCalibration(sim.time);
+    assert.equal(sim.filter.getState(sim.time + 8000).calibration, 'failed');
+});
+
+test('a dropout hides the trend and resuming cannot integrate across the gap', () => {
+    const sim = simulation();
+    sim.run(1200, () => [2, 0]);
+    assert.ok(sim.state.active);
+    const stale = sim.filter.getState(sim.time + 700);
+    assert.equal(stale.quality, 'stale');
+    assert.equal(stale.active, false);
+    const resumed = sim.filter.updateMotion({timestamp: sim.time + 1500, east: 1, north: 0});
+    assert.equal(resumed.quality, 'uncertain');
+    assert.equal(resumed.active, false);
+});
+
+test('speed above the display limit remains in the estimate throughout braking', () => {
+    for (const airborne of [false, true]) {
+        const sim = simulation();
+        if (airborne) sim.filter.startInFlight(sim.time);
+        else sim.filter.startCalibration(sim.time);
+        sim.run(4200);
+        sim.run(16800, () => [-0.48, 0.64]);
+        assert.ok(Math.abs(sim.state.speed - 13.44) < 0.15);
+        assert.ok(Math.abs(sim.state.east / sim.state.north + 0.75) < 1e-8);
+        sim.run(2520, () => [0.48, -0.64]);
+        assert.ok(Math.abs(sim.state.speed - 11.424) < 0.15);
+        sim.run(3500, () => [0.48, -0.64]);
+        assert.ok(Math.abs(sim.state.speed - 8.624) < 0.15);
+    }
+});
+
+test('airborne start discards ground bias and quiet motion or GPS cannot establish a speed', () => {
+    const sim = simulation();
+    sim.filter.startCalibration(sim.time);
+    sim.run(4000, () => [0.2, 0]);
+    assert.ok(sim.filter.profile.east > 0.19);
+    const start = sim.filter.startInFlight(sim.time);
+    assert.equal(start.calibration, 'in-flight');
+    assert.equal(start.relative, true);
+    assert.equal(start.observed, false);
+    assert.equal(sim.filter.profile, null);
+    for (let i = 0; i < 6; i++) {
+        sim.run(1000, () => [0.07, 0]);
+        const state = sim.fix(3 * i, 0);
+        assert.equal(state.quality, 'good');
+        assert.equal(state.observed, false);
+        assert.equal(state.active, false);
+    }
+    sim.run(160, () => [2, 0]);
+    sim.run(800);
+    assert.equal(sim.state.observed, false);
+});
+
+test('airborne impulse is a recent delta-v, independent of GPS and hidden when evidence expires', () => {
+    const sim = simulation();
+    sim.filter.startInFlight(sim.time);
+    sim.run(1400, () => [0, -0.8]);
+    const change = sim.state;
+    assert.equal(change.relative, true);
+    assert.ok(change.observed && change.active && change.north < -0.9);
+    sim.fix(0, 0);
+    sim.run(1000);
+    const beforeFix = sim.state;
+    const afterFix = sim.fix(0, 8);
+    assert.equal(afterFix.relative, true);
+    assert.equal(afterFix.north, beforeFix.north);
+    sim.run(3500);
+    assert.equal(sim.state.observed, false);
+    assert.equal(sim.state.active, false);
+    sim.run(1400, () => [0, 0.8]);
+    assert.ok(sim.state.observed && sim.state.relative);
+    assert.ok(Math.abs(sim.state.north) < 0.15);
+    assert.equal(sim.filter.getState(sim.time + 800).observed, false);
+    sim.filter.reset();
+    assert.equal(sim.state.relative, true);
+    assert.equal(sim.state.observed, false);
+    sim.filter.startCalibration(sim.time);
+    sim.run(4000);
+    assert.equal(sim.state.relative, false);
+    assert.equal(sim.state.observed, true);
+});
+
+test('acceleration is independent of velocity while accelerating, coasting, and braking', () => {
+    const sim = simulation();
+    sim.filter.startInFlight(sim.time);
+    assert.equal(sim.state.acceleration, null);
+    sim.run(700);
+    assert.equal(sim.state.observed, false);
+    assert.deepEqual(sim.state.acceleration, { east: 0, north: 0 });
+    const initial = sim.run(700, () => [0.8, 0.6]);
+    assert.ok(initial.some(s => s.acceleration?.east > 0.5 && !s.active));
+    sim.run(1300, () => [0.8, 0.6]);
+    assert.ok(Math.abs(sim.state.acceleration.east - 0.8) < 1e-8);
+    assert.ok(Math.abs(sim.state.acceleration.north - 0.6) < 1e-8);
+    sim.run(700);
+    assert.ok(sim.state.active);
+    assert.deepEqual(sim.state.acceleration, { east: 0, north: 0 });
+    sim.run(700, () => [-0.8, -0.6]);
+    assert.ok(sim.state.east > 0 && sim.state.north > 0);
+    assert.ok(sim.state.acceleration.east < -0.7 && sim.state.acceleration.north < -0.5);
+    assert.deepEqual(sim.fix(200, 400).acceleration, sim.state.acceleration);
+});
+
+test('short jolts and vibration cannot displace the acceleration marker', () => {
+    for (const phase of [0, 60, 120]) {
+        const sim = simulation();
+        sim.run(720 + phase);
+        const jolt = sim.run(80, () => [1.5, 0.5]);
+        const settling = sim.run(700);
+        const vibration = sim.run(5000, t => [1.1 * Math.sin(2 * Math.PI * 4.5 * t),
+            0.6 * Math.cos(2 * Math.PI * 9 * t)]);
+        for (const state of [...jolt, ...settling, ...vibration]) {
+            assert.deepEqual(state.acceleration, { east: 0, north: 0 });
+        }
+    }
+});
+
+test('acceleration honors calibrated bias and clears on noise, dropout, recalibration and reset', () => {
+    const sim = simulation();
+    const bias = () => [0.2, -0.15];
+    sim.filter.startCalibration(sim.time);
+    assert.ok(sim.run(2400, bias).every(s => s.acceleration === null));
+    sim.run(1600, bias);
+    assert.deepEqual(sim.state.acceleration, { east: 0, north: 0 });
+    sim.run(1000, () => [0.7, -0.35]);
+    assert.ok(Math.abs(sim.state.acceleration.east - 0.5) < 1e-8);
+    assert.ok(Math.abs(sim.state.acceleration.north + 0.2) < 1e-8);
+    sim.run(1000, t => [5 * Math.sin(2 * Math.PI * 7 * t), 0]);
+    assert.equal(sim.state.acceleration, null);
+    sim.run(1500, bias);
+    assert.deepEqual(sim.state.acceleration, { east: 0, north: 0 });
+    assert.equal(sim.filter.getState(sim.time + 800).acceleration, null);
+    assert.equal(sim.filter.updateMotion({ timestamp: sim.time + 800, east: 1, north: 0 }).acceleration, null);
+    assert.equal(sim.filter.startCalibration(sim.time + 800).acceleration, null);
+    sim.filter.reset();
+    assert.equal(sim.state.acceleration, null);
+});

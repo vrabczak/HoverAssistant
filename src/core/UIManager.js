@@ -35,6 +35,23 @@ export class UIManager {
             grantPermissionButton: document.getElementById('grant-permission'),
             denyPermissionButton: document.getElementById('deny-permission'),
             closeErrorButton: document.getElementById('close-error'),
+            motionButton: document.getElementById('motion-setup'),
+            motionModal: document.getElementById('motion-modal'),
+            motionForm: document.getElementById('motion-form'),
+            motionCancel: document.getElementById('motion-cancel'),
+            motionOff: document.getElementById('motion-off'),
+            motionFlight: document.getElementById('motion-flight'),
+            motionAlign: document.getElementById('motion-align'),
+            headingInput: document.getElementById('calibration-heading'),
+            followHeading: document.getElementById('follow-heading'),
+            trendValue: document.getElementById('trend-value'),
+            verticalValue: document.getElementById('vertical-value'),
+            verticalGauge: document.getElementById('vertical-gauge'),
+            motionReadout: document.getElementById('motion-readout'),
+            accelerationValue: document.getElementById('acceleration-value'),
+            horizontalLabel: document.getElementById('horizontal-label'),
+            verticalLabel: document.getElementById('vertical-label'),
+            motionStatus: document.getElementById('motion-status'),
 
             // Status indicators
             gpsStatus: document.getElementById('gps-status'),
@@ -62,6 +79,29 @@ export class UIManager {
      * Setup event listeners
      */
     setupEventListeners() {
+        const el = this.elements;
+        el.motionButton.addEventListener('click', () => this.emit('ui:motion-setup'));
+        el.motionFlight.addEventListener('click', () => {
+            el.motionModal.classList.add('hidden');
+            this.emit('ui:motion-flight');
+        });
+        el.motionAlign.addEventListener('click', () => {
+            if (!el.headingInput.reportValidity()) return;
+            el.motionModal.classList.add('hidden');
+            this.emit('ui:align-heading', el.headingInput.valueAsNumber % 360);
+        });
+        el.motionCancel.addEventListener('click', () => el.motionModal.classList.add('hidden'));
+        el.motionOff.addEventListener('click', () => {
+            el.motionModal.classList.add('hidden');
+            this.emit('ui:motion-off');
+        });
+        el.motionForm.addEventListener('submit', event => {
+            event.preventDefault();
+            if (!el.motionForm.reportValidity()) return;
+            el.motionModal.classList.add('hidden');
+            this.emit('ui:calibrate', { heading: el.headingInput.valueAsNumber % 360,
+                follow: el.followHeading.checked });
+        });
         // Mark button
         this.elements.markButton.addEventListener('click', () => {
             this.emit('ui:mark');
@@ -139,6 +179,11 @@ export class UIManager {
                 accuracyElement.textContent = 'Accuracy: --';
                 break;
 
+            case 'stale':
+                statusElement.textContent = 'GPS: Stale fix';
+                accuracyElement.textContent = 'Accuracy: --';
+                break;
+
             case 'error':
                 statusElement.textContent = 'GPS: Error';
                 statusElement.classList.add('error');
@@ -152,8 +197,49 @@ export class UIManager {
      * Update coordinate display
      */
     updateCoordinates(distance, bearing) {
-        this.elements.distanceValue.textContent = `${distance.toFixed(2)}m`;
-        this.elements.bearingValue.textContent = `${Math.round(bearing)}°`;
+        this.elements.distanceValue.textContent = `${distance.toFixed(1)} m`;
+        this.elements.bearingValue.textContent = distance < 0.1 ? '—' : `${Math.round(bearing) % 360}°`;
+    }
+
+    showMotionSetup(heading, active, follow, canAlign = false) {
+        this.elements.motionOff.hidden = !active;
+        this.elements.motionAlign.hidden = !canAlign;
+        this.elements.followHeading.checked = Boolean(follow);
+        this.elements.headingInput.value = String(Math.round(heading) % 360);
+        this.elements.motionModal.classList.remove('hidden');
+        this.elements.headingInput.focus();
+    }
+
+    showTrends(horizontal, vertical, status, inFlight = false) {
+        const horizontalValid = horizontal?.active && horizontal.observed !== false;
+        const horizontalText = horizontalValid ? `${horizontal.speed.toFixed(1)} m/s` : '—';
+        const available = vertical?.quality === 'good' && vertical.observed !== false && Number.isFinite(vertical.speed);
+        const relativeVertical = inFlight && vertical?.relative !== false;
+        const acceleration = horizontal?.acceleration;
+        const accelerationText = acceleration && Number.isFinite(acceleration.east) && Number.isFinite(acceleration.north)
+            ? `${Math.hypot(acceleration.east, acceleration.north).toFixed(1)} m/s²` : '—';
+        const gauge = this.elements.verticalGauge;
+        this.elements.motionReadout.dataset.relative = String(inFlight);
+        this.elements.verticalValue.dataset.relative = gauge.dataset.relative = String(relativeVertical);
+        gauge.dataset.available = String(available);
+        let verticalText = '—';
+        if (available) {
+            const speed = vertical.speed;
+            const magnitude = Math.abs(speed).toFixed(1);
+            const sign = magnitude === '0.0' ? '' : (speed > 0 ? '+' : '−');
+            verticalText = `${sign}${magnitude} m/s`;
+            const scaleLimit = 5;
+            const scaled = Math.max(-1, Math.min(1, speed / scaleLimit));
+            gauge.style.setProperty('--level', `${50 - 50 * scaled}%`);
+        }
+        for (const [element, value] of [
+            [this.elements.horizontalLabel, inFlight ? 'Uncalibrated Δv' : 'Horizontal speed'],
+            [this.elements.accelerationValue, accelerationText],
+            [this.elements.verticalLabel, relativeVertical ? 'Vertical Δv' : 'Vertical trend'],
+            [this.elements.trendValue, horizontalText],
+            [this.elements.verticalValue, verticalText], [this.elements.motionStatus, status]]) {
+            if (element.textContent !== value) element.textContent = value;
+        }
     }
 
     /**
@@ -318,7 +404,7 @@ export class UIManager {
             if (element && element.removeEventListener) {
                 // Clone node to remove all event listeners
                 const newElement = element.cloneNode(true);
-                element.parentNode.replaceChild(newElement, element);
+                element.parentNode?.replaceChild(newElement, element);
             }
         });
 
