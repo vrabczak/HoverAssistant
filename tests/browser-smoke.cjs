@@ -261,6 +261,17 @@ async function run() {
             await evaluate("document.querySelector('#calibration-heading').select()");
             await send('Input.insertText', {text: String(degrees)});
         };
+        const expectHeading = degrees => waitFor(async () => (await text('heading-value')) === degrees + '°',
+            'tracked HDG ' + degrees + '°');
+        const dragHeading = async () => {
+            const point = await evaluate(`(() => {
+                const r = document.getElementById('hover-display').getBoundingClientRect();
+                return {x:r.left+r.width/2, y:r.top+r.height/4};
+            })()`);
+            await send('Input.dispatchMouseEvent', {type:'mousePressed', ...point, button:'left', clickCount:1});
+            await send('Input.dispatchMouseEvent', {type:'mouseMoved', x:point.x-50, y:point.y, buttons:1});
+            await send('Input.dispatchMouseEvent', {type:'mouseReleased', x:point.x-50, y:point.y, button:'left'});
+        };
         const checkAccelerationRing = async moving => {
             const ring = await waitFor(async () => {
                 const ring = await accelerationPaint();
@@ -296,6 +307,28 @@ async function run() {
         await checkLayout(844, 390);
         await viewport(390, 844);
         await checkAccelerationRing(false);
+        // The tablet can start at any yaw on the pilot's thigh. A new HDG
+        // captures its current pose, including when a turn crosses north.
+        await evaluate('window.fixtureYaw=41');
+        await delay(150);
+        await inputHeading(350);
+        await click('#motion-align');
+        await expectHeading(350);
+        await evaluate('window.fixtureYaw=21');
+        await expectHeading(10);
+        await dragHeading();
+        await expectHeading(20);
+        await evaluate('window.fixtureYaw=36');
+        await expectHeading(5);
+        await inputHeading(180);
+        await click('#motion-align');
+        await expectHeading(180);
+        await evaluate('window.fixtureYaw=46');
+        await expectHeading(170);
+        assert.ok(await homeInsetVisible(), 'Indicated HDG alone leaves GPS on the north-up inset');
+        assert.equal(await text('distance-value'), '0.0 m');
+        await evaluate('window.fixtureYaw=0');
+        await expectHeading(216);
         await fix(30, 2);
         await waitFor(async () => parseFloat(await text('distance-value')) > 5 &&
             (await paint('home','home-inset-canvas')).x < -3, 'off-scale westward home stays visible in north-up inset');
@@ -315,6 +348,7 @@ async function run() {
         }, 'contrasting in-flight arrow and matching readout after theme switch');
         await checkAccelerationRing(true);
         await inputHeading(90);
+        await click('#heading-true');
         await click('#motion-align');
         await waitFor(async () => !(await homeInsetVisible()) && (await paint('home')).y > 5,
             'westward home appears aft on east-facing aligned compass');
@@ -339,6 +373,15 @@ async function run() {
         await click('#motion-form button[type=submit]');
         assert.deepEqual(await evaluate('motionPermissions'), [true, true], 'Setup reuses granted permission');
         await waitFor(async () => (await text('motion-status')).includes('Motion ready'), 'calibration completion');
+        await expectHeading(90);
+        await dragHeading();
+        await expectHeading(100);
+        await evaluate('window.fixtureYaw=350');
+        await expectHeading(110);
+        await inputHeading(270);
+        await click('#motion-align');
+        await evaluate('window.fixtureYaw=0');
+        await expectHeading(260);
         assert.equal(await text('trend-value'), '—');
         assert.equal(await text('vertical-value'), '0.0 m/s');
         const restingGauge = await gaugeReading();
@@ -358,9 +401,10 @@ async function run() {
         await waitFor(async () => parseFloat(await text('trend-value')) > 0.2 &&
             (await text('vertical-value')).startsWith('+'), 'horizontal motion and climb');
         await checkGaugeDirection(1);
-        const groundPaint = await velocityPaint();
-        assert.ok(groundPaint.count > 4 && groundPaint.rgb[2] > groundPaint.rgb[0],
-            'Calibrated canvas arrow and text share a blue color');
+        const groundPaint = await waitFor(async () => {
+            const arrow = await velocityPaint();
+            return arrow.count > 4 && arrow.rgb[2] > arrow.rgb[0] && arrow;
+        }, 'calibrated canvas arrow and text share a blue color');
         await checkAccelerationRing(true);
         console.log('Moving:', await text('trend-value'), await text('vertical-value'), 'arrow pixels:', groundPaint.count);
         await evaluate('window.accel = {x:0,y:0,z:-2.5}');
@@ -393,9 +437,15 @@ async function run() {
         assert.equal(await relativeArrowVisible(), false);
         await evaluate('window.accel={x:1,y:0,z:1}');
         await waitFor(relativeArrowVisible, 'resumed inertial detection without recalibration');
+        await inputHeading(345);
+        await click('#motion-form button[type=submit]');
+        await waitFor(async () => (await text('motion-status')).includes('Ground calibration failed'),
+            'moving tablet cannot establish rest');
+        await evaluate('window.fixtureYaw=340');
+        await expectHeading(5);
         assert.deepEqual(await evaluate('motionPermissions'), [true, true], 'Resume reuses granted permission');
         assert.deepEqual(exceptions, []);
-        console.log('PASS: startup, home/heading alignment, both inertial symbols and themes, scale limits, calibration and resume');
+        console.log('PASS: entered and dragged HDG follows turns, GPS home, inertial cues, calibration and resume');
     } catch (error) {
         if (evaluate && ws?.readyState === WebSocket.OPEN) {
             console.error('Page state:', await evaluate("document.body.innerText.slice(0,1000)").catch(() => 'unavailable'));

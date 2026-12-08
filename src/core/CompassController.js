@@ -3,9 +3,11 @@
  * Drag direction controls compass rotation based on position relative to center
  */
 export class CompassController {
-    constructor(canvas, onHeadingChange) {
+    constructor(canvas, onHeadingChange, { onStart, onEnd } = {}) {
         this.canvas = canvas;
         this.onHeadingChange = onHeadingChange; // Callback function when heading changes
+        this.onStart = onStart;
+        this.onEnd = onEnd;
 
         this.isDragging = false;
         this.lastMouseX = 0;
@@ -56,10 +58,12 @@ export class CompassController {
      * Handle mouse down event
      */
     handleMouseDown(event) {
+        if (event.button > 0) return;
         this.isDragging = true;
         this.lastMouseX = event.clientX;
         this.lastMouseY = event.clientY;
         this.updateCenter();
+        this.onStart?.();
         event.preventDefault();
     }
 
@@ -99,18 +103,21 @@ export class CompassController {
      * Handle mouse up event
      */
     handleMouseUp(event) {
+        if (!this.isDragging) return;
         this.isDragging = false;
+        this.onEnd?.(true);
     }
 
     /**
      * Handle touch start event
      */
     handleTouchStart(event) {
-        if (event.touches.length > 0) {
+        if (event.touches.length === 1 && !this.isDragging) {
             this.isDragging = true;
             this.lastMouseX = event.touches[0].clientX;
             this.lastMouseY = event.touches[0].clientY;
             this.updateCenter();
+            this.onStart?.();
             event.preventDefault();
         }
     }
@@ -151,7 +158,9 @@ export class CompassController {
      * Handle touch end event
      */
     handleTouchEnd(event) {
+        if (!this.isDragging) return;
         this.isDragging = false;
+        this.onEnd?.(event.type !== 'touchcancel');
         event.preventDefault();
     }
 

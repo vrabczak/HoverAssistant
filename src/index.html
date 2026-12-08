@@ -85,15 +85,16 @@
             <div id="motion-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="motion-title">
                 <form id="motion-form" class="modal-content">
                     <h2 id="motion-title">Motion setup</h2>
-                    <p>Secure the device with its top edge forward if flat, or its rear camera forward if upright. Start in flight to show changes in velocity (Δv).</p>
+                    <p>Keep the tablet steady on your thigh, screen up, rear camera facing the floor and the top edge pointing towards the nose.</p>
                     <button id="motion-flight" class="primary-button" type="button">Start without calibration</button>
-                    <p class="ground-instructions">Enter the current true heading to put the marked point on the nose-up compass. For ground calibration, remain stationary for four seconds under normal vibration.</p>
-                    <label class="heading-input">Aircraft heading (° true)
+                    <p>Enter the HDG shown on the aircraft instrument, or drag the compass to match it. The display follows turns from that heading.</p>
+                    <label class="heading-input">Indicated aircraft heading (°)
                         <input id="calibration-heading" type="number" inputmode="decimal" min="0" max="360" step="any" required>
                     </label>
-                    <label class="heading-input"><input type="checkbox" id="follow-heading"> Rotate display with aircraft</label>
+                    <label class="heading-input"><input type="checkbox" id="heading-true"> Instrument shows true heading (°T)</label>
+                    <p class="ground-instructions">True heading places the marked point on the main compass. For ground calibration, remain stationary for four seconds under normal vibration.</p>
                     <div class="modal-buttons">
-                        <button id="motion-align" class="secondary-button" type="button" hidden>Set heading in flight</button>
+                        <button id="motion-align" class="secondary-button" type="button">Set heading</button>
                         <button class="primary-button" type="submit">Calibrate on ground</button>
                         <button id="motion-cancel" class="secondary-button" type="button">Cancel</button>
                         <button id="motion-off" class="secondary-button" type="button" hidden>Turn sensors off</button>
@@ -104,7 +105,7 @@
             <div id="permission-modal" class="modal hidden">
                 <div class="modal-content">
                     <h2>Enable hover tracking</h2>
-                    <p>Allow location and motion access to start, including in flight. Secure the phone with the screen’s top edge forward if flat, or the rear camera forward if upright.</p>
+                    <p>Allow location and motion access to start tracking. Place the tablet on your thigh, screen up, rear camera facing the floor and the top edge pointing towards the nose.</p>
                     <div class="modal-buttons">
                         <button id="grant-permission" class="primary-button">Grant Permission</button>
                         <button id="deny-permission" class="secondary-button">Cancel</button>

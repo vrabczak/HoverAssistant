@@ -58,6 +58,59 @@ test('mark refreshes a stale fix without silently moving the reference to a late
     assert.ok(app.markedPosition && Date.now() - app.markedPosition.timestamp < 1000);
 });
 
+test('the most recent pilot entry anchors the next attitude and survives a brief interruption', () => {
+    const app = Object.assign(Object.create(HoverAssistant.prototype), {
+        motionLive: true, measuredHeading: null, pendingHeading: null, headingOffset: null,
+        horizontal: { updatePosition() {}, startInFlight() {} }, vertical: { startInFlight() {} },
+        position: new LocalPosition(), displayManager: { setInFlightFrame() {} }
+    });
+    app.setAircraftHeading(270, false);
+    app.setAircraftHeading(350, false);
+    app.onSensorHeading(113);
+    assert.equal(app.indicatedHeading(), 350);
+    app.onSensorHeading(133);
+    assert.equal(app.indicatedHeading(), 10);
+    app.onSensorHeading(null);
+    assert.equal(app.indicatedHeading(), null);
+    app.onSensorHeading(130);
+    assert.equal(app.indicatedHeading(), 7);
+    app.onSensorHeading(null, true);
+    app.onSensorHeading(0);
+    assert.equal(app.indicatedHeading(), null, 'A new sensor coordinate system needs a new HDG');
+    app.setAircraftHeading(360, false);
+    app.onSensorHeading(359);
+    assert.equal(app.indicatedHeading(), 359);
+});
+
+test('a calibrated GPS prediction uses the latest true alignment in both directions', () => {
+    const now = performance.now(), fixTime = Date.now();
+    const trend = { east: 0, north: 1, active: true, quality: 'good', calibration: 'calibrated' };
+    const app = Object.assign(Object.create(HoverAssistant.prototype), {
+        motionLive: true, measuredHeading: 70, pendingHeading: null, headingOffset: null, biasApplied: true,
+        horizontal: { updateMotion: () => trend, getState: () => trend, updatePosition(p) { this.anchor = p; } },
+        vertical: { updateMotion: () => trend }, position: new LocalPosition(), displayManager: { setInFlightFrame() {} },
+        uiManager: { updateGPSStatus() {}, enableMarkButton() {} }
+    });
+    app.onPositionUpdate({ ...origin, timestamp: fixTime - 1000 });
+    app.setAircraftHeading(160, true);
+    app.onMotionSample({ timestamp: now });
+    app.onMotionSample({ timestamp: now + 100 });
+    assert.ok(Math.abs(app.position.east - 0.1) < 1e-8 && Math.abs(app.position.north) < 1e-8);
+    app.onPositionUpdate(fix(4, 0, fixTime));
+    assert.ok(Math.abs(app.horizontal.anchor.east) < 1e-6 && Math.abs(app.horizontal.anchor.north - 4) < 1e-6);
+    app.setAircraftHeading(250, true);
+    assert.deepEqual(app.horizontal.anchor, {});
+    const before = app.position.north;
+    app.onMotionSample({ timestamp: now + 200 });
+    app.onMotionSample({ timestamp: now + 300 });
+    assert.ok(Math.abs(app.position.north - before + 0.1) < 1e-8);
+    app.setAircraftHeading(211, false);
+    const after = app.position.getPosition();
+    app.onMotionSample({ timestamp: now + 400 });
+    app.onMotionSample({ timestamp: now + 500 });
+    assert.deepEqual(app.position.getPosition(), after, 'A magnetic heading cannot project speed onto the true GPS axes');
+});
+
 test('first fix is delivered and a paused permission request cannot create a late watcher', async () => {
     const gps = new GPSManager();
     const first = { coords: origin, timestamp: 1000 };

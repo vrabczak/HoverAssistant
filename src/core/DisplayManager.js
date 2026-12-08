@@ -90,8 +90,12 @@ export class DisplayManager {
         this.currentPosition = null;
         this.motionTrend = null;
         this.inFlightFrame = false;
-        this.localHeading = null;
+        this.tracksNose = false;
+        this.motionHeading = null;
         this.trueNoseHeading = null;
+        this.indicatedHeading = null;
+        this.dragStartHeading = null;
+        this.dragHeading = null;
         this.light = false;
         this.handleResize = this.handleResize.bind(this);
 
@@ -144,8 +148,9 @@ export class DisplayManager {
                 this.slotObserver = new ResizeObserver(this.handleResize);
                 this.slotObserver.observe(this.canvas.parentElement);
             }
-            this.compassController = new CompassController(this.canvas, (rotationDelta) => {
-                this.onHeadingChange(rotationDelta);
+            this.compassController = new CompassController(this.canvas, delta => this.onHeadingChange(delta), {
+                onStart: () => { this.dragStartHeading = this.getSelectedHeading(); },
+                onEnd: commit => this.endHeadingDrag(commit)
             });
             this.updateThemeColors(); // Set initial theme colors
             this.updateHeadingDisplay(); // Initialize heading display
@@ -276,18 +281,16 @@ export class DisplayManager {
         this.drawGrid(centerX, centerY);
         this.drawCircles(centerX, centerY);
         if (this.motionTrend?.speed > 0) this.drawMotionTrend(centerX, centerY);
-        const mapHeading = this.inFlightFrame ? this.trueNoseHeading : this.selectedHeading;
         drawHome(this.ctx, centerX, centerY, this.compassRadius, this.currentPosition, this.markedPosition,
-            mapHeading, this.light);
+            this.mapHeading, this.light);
         if (this.motionTrend?.acceleration) this.drawAcceleration(centerX, centerY);
-        drawAircraft(this.ctx, centerX, centerY, this.compassRadius, this.light, !this.inFlightFrame);
+        drawAircraft(this.ctx, centerX, centerY, this.compassRadius, this.light, !this.tracksNose);
         this.drawInset();
     }
 
     drawInset() {
         if (!this.homeInset || !this.insetCtx) return;
-        const visible = Boolean(this.inFlightFrame && this.trueNoseHeading === null &&
-            this.currentPosition && this.markedPosition);
+        const visible = Boolean(this.mapHeading === null && this.currentPosition && this.markedPosition);
         this.homeInset.hidden = !visible;
         if (visible) {
             const cx = this.insetCanvas.width / 2, cy = this.insetCanvas.height / 2;
@@ -374,7 +377,7 @@ export class DisplayManager {
     setMotionTrend(state) {
         this.motionTrend = null;
         if (state?.quality !== 'good' || Boolean(state.relative) !== this.inFlightFrame ||
-            (this.inFlightFrame && this.localHeading === null)) return;
+            (this.tracksNose && this.motionHeading === null)) return;
         const { east, north, speed, acceleration } = state;
         const showArrow = state.active && state.observed !== false && Number.isFinite(speed) && speed > 0 &&
             Number.isFinite(east) && Number.isFinite(north) && (east !== 0 || north !== 0);
@@ -384,21 +387,34 @@ export class DisplayManager {
         }
     }
 
-    setInFlightFrame(enabled, heading = null, trueNoseHeading = null) {
+    get cardHeading() {
+        return this.dragHeading ?? this.indicatedHeading ?? (this.tracksNose ? null : this.selectedHeading);
+    }
+
+    get mapHeading() {
+        // A cockpit instrument may indicate magnetic heading. A GPS bearing uses true north.
+        return this.tracksNose || this.indicatedHeading !== null || this.dragHeading !== null ?
+            this.trueNoseHeading : this.selectedHeading;
+    }
+
+    setInFlightFrame(enabled, heading = null, trueNoseHeading = null, indicatedHeading = trueNoseHeading,
+        tracking = enabled || Number.isFinite(heading)) {
         const changed = this.inFlightFrame !== enabled;
-        const previousTrue = this.trueNoseHeading;
+        const previousHeading = this.cardHeading;
         this.inFlightFrame = enabled;
-        this.localHeading = enabled && Number.isFinite(heading) ? heading : null;
-        this.trueNoseHeading = enabled && Number.isFinite(trueNoseHeading) ? trueNoseHeading : null;
-        if (changed || (enabled && this.localHeading === null)) {
+        this.tracksNose = tracking;
+        this.motionHeading = Number.isFinite(heading) ? heading : null;
+        this.trueNoseHeading = Number.isFinite(trueNoseHeading) ? trueNoseHeading : null;
+        this.indicatedHeading = Number.isFinite(indicatedHeading) ? indicatedHeading : null;
+        if (changed || (this.tracksNose && this.motionHeading === null)) {
             this.motionTrend = null;
         }
-        if (changed || previousTrue !== this.trueNoseHeading) this.updateHeadingDisplay();
+        if (previousHeading !== this.cardHeading) this.updateHeadingDisplay();
     }
 
     drawMotionTrend(centerX, centerY) {
         const { east, north, speed } = this.motionTrend;
-        const direction = this.toScreenVector(east, north, this.inFlightFrame ? this.localHeading : this.selectedHeading);
+        const direction = this.toScreenVector(east, north, this.motionHeading ?? this.selectedHeading);
         const angle = Math.atan2(direction.y, direction.x);
         const intensity = Math.min(speed / 10, 1);
         // Keep the head readable at hover speeds and scale the shaft up to 10 m/s.
@@ -430,7 +446,7 @@ export class DisplayManager {
 
     drawAcceleration(centerX, centerY) {
         const { east, north } = this.motionTrend.acceleration;
-        const vector = this.toScreenVector(east, north, this.inFlightFrame ? this.localHeading : this.selectedHeading);
+        const vector = this.toScreenVector(east, north, this.motionHeading ?? this.selectedHeading);
         const radius = Math.max(4, Math.min(8, this.compassRadius * 0.045));
         const scale = Math.max(0, this.compassRadius - radius - 4) / Math.max(2, Math.hypot(east, north));
         const ctx = this.ctx;
@@ -467,8 +483,9 @@ export class DisplayManager {
 
         const labelRadius = this.compassRadius + Math.ceil(fontSize / 2) + 2;
 
-        for (const [label, east, north] of (this.inFlightFrame ? BODY_DIRECTIONS : CARDINALS)) {
-            const vector = this.toScreenVector(east, north, this.inFlightFrame ? 0 : this.selectedHeading);
+        const heading = this.cardHeading;
+        for (const [label, east, north] of (heading === null ? BODY_DIRECTIONS : CARDINALS)) {
+            const vector = this.toScreenVector(east, north, heading ?? 0);
             const x = centerX + vector.x * labelRadius;
             const y = centerY + vector.y * labelRadius;
             this.ctx.strokeText(label, x, y);
@@ -480,9 +497,21 @@ export class DisplayManager {
      * Handle heading change from compass controller
      */
     onHeadingChange(rotationDelta) {
-        if (this.inFlightFrame) return;
-        this.onManualHeadingChange?.();
-        this.selectedHeading = (this.selectedHeading + rotationDelta + 360) % 360;
+        const base = this.dragHeading ?? this.dragStartHeading;
+        if (base === null || !Number.isFinite(rotationDelta)) return;
+        this.dragHeading = (((base + rotationDelta) % 360) + 360) % 360;
+        this.updateHeadingDisplay();
+    }
+
+    endHeadingDrag(commit) {
+        const heading = this.dragHeading;
+        this.dragStartHeading = null;
+        this.dragHeading = null;
+        if (commit && heading !== null) {
+            // Keep the GPS-only map azimuth independent of a magnetic instrument indication.
+            this.indicatedHeading = heading;
+            this.onManualHeadingChange?.(heading);
+        }
         this.updateHeadingDisplay();
     }
 
@@ -492,7 +521,7 @@ export class DisplayManager {
     updateHeadingDisplay() {
         const headingElement = document.getElementById('heading-value');
         if (headingElement) {
-            const heading = this.inFlightFrame ? this.trueNoseHeading : this.selectedHeading;
+            const heading = this.cardHeading;
             headingElement.textContent = Number.isFinite(heading) ? `${(Math.round(heading) % 360 + 360) % 360}°` : '—';
         }
     }
@@ -501,7 +530,7 @@ export class DisplayManager {
      * Get selected heading
      */
     getSelectedHeading() {
-        return this.selectedHeading;
+        return this.cardHeading ?? this.selectedHeading;
     }
 
     /**

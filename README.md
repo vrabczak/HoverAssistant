@@ -1,16 +1,16 @@
 # Helicopter Hover Assistant
 
-A single-page web application that shows a helicopter’s estimated position relative to a marked hover point. A rigidly mounted phone or tablet can also show the direction and speed of recent horizontal drift and a climb or descent trend.
+A single-page web application that shows a helicopter’s estimated position relative to a marked hover point. A phone or tablet held steady relative to the aircraft can also show the direction of recent drift, changes in speed and a climb or descent trend.
 
 ## Features
 
 - **GPS positioning** with optional motion-sensor updates between fixes
-- **Interactive compass heading selection** with intuitive drag controls
+- **Aircraft heading** entered from the aircraft instrument or set by dragging the compass. Motion sensors track subsequent turns.
 - **Day/Night theme system** with automatic detection and manual toggle
 - **Visual grid display** (1-meter scale, 5-meter range)
 - **Concentric circles** at radii of 1, 2, 3 and 4 meters inside the 5-meter compass ring
 - **Aircraft-centered display** with a house showing the direction back to the marked point
-- **Heading-relative navigation** - position display rotates with selected compass heading
+- **Heading-relative navigation** with the marked point on the nose-up compass when true heading is available
 - **Cardinal direction labels** (N/S/E/W) that rotate with compass orientation
 - **Offline capability** - runs as a single HTML file
 - **Mobile-optimized** interface for use on tablets and smartphones
@@ -37,10 +37,10 @@ A single-page web application that shows a helicopter’s estimated position rel
 
 ## Usage
 
-1. Secure the device in its mount. Point the top edge of a flat screen forward, or the rear camera forward for an upright mount.
+1. Place the tablet on your thigh, screen up and rear camera facing the floor. Point the top edge roughly towards the nose and keep it steady relative to the cockpit. Turning your leg or the tablet also changes the measured heading.
 2. Open the app over HTTPS and allow location and motion access. Tracking starts immediately, including in flight. Once a recent GPS fix is available, press **Mark Position** to set or replace the hover reference.
-3. Optional in flight: open **Set up motion**, enter the aircraft’s current **true heading**, then choose **Set heading in flight** to show the marked point on the nose-up compass. This aligns the map while retaining the current Δv estimate.
-4. If stationary on the ground, you can obtain a velocity estimate from a known rest point. Under normal vibration, open **Set up motion**, enter the aircraft’s **true heading**, choose **Calibrate on ground** and keep the mount still for four seconds.
+3. On the ground or in flight, open **Set up motion**, enter the current HDG from the aircraft instrument and choose **Set heading**. You can enter it before the first motion sample. You can also drag the compass until HDG matches the instrument. The display follows subsequent turns. If the instrument gives a magnetic heading or its reference is unknown, leave **Instrument shows true heading (°T)** unchecked. Select it when the instrument reads true heading to place the marked point on the main compass.
+4. If stationary on the ground, you can obtain a velocity estimate from a known rest point. Under normal vibration, open **Set up motion**, enter the current indicated heading, choose **Calibrate on ground** and keep the tablet still for four seconds.
 5. Hiding the app pauses the sensors. Returning resumes previously enabled sensors in flight mode with a fresh motion reference. **Set up motion** also lets you restart without calibration or turn the sensors off.
 
 ### Display Elements
@@ -50,28 +50,19 @@ A single-page web application that shows a helicopter’s estimated position rel
 - **Green circles:** Distance rings at 1m, 2m, 3m, and 4m radius
 - **Compass ring:** Outer 5m circle with interactive heading selection
 - **N/S/E/W labels:** Cardinal directions that rotate with selected heading
-- **HDG** sets the heading shown at the top of the grid. Select **Rotate display with aircraft** during calibration for a heading-up view. Dragging the compass returns to manual rotation.
-- **Marked point** reaches the rim at 5 m and stays there along its bearing beyond that distance. The distance and bearing below the compass continue to the actual mark. During an airborne start with unknown true heading, a small north-up compass shows the house while the main compass shows motion relative to the nose.
+- **HDG** shows the indicated heading and follows turns detected by the tablet. If the tablet shifts on your thigh or HDG drifts, realign it with the aircraft instrument.
+- **Marked point** reaches the rim at 5 m and stays there along its bearing beyond that distance. The distance and bearing below the compass continue to the actual mark. With a magnetic or unknown heading reference, a small north-up compass shows the house while the main compass shows motion relative to the nose.
 - **Acceleration** is the hollow circle. Its direction gives the direction of horizontal acceleration. Its distance from center grows linearly up to 2 m/s². Above that value the circle stays at the rim and the number below continues beyond the scale.
 - **Velocity** is the arrow. Above 10 m/s its tip stays at the rim and the numeric estimate continues above 10 m/s. After ground calibration the blue arrow represents estimated velocity. When starting in flight the aircraft’s initial velocity is unknown. The amber arrow shows a measured change in velocity (Δv), with the nose at the top of the display. Speed and acceleration can point in opposite directions during braking.
 - **Vertical trend** uses the bar to the right of the compass with zero at the center and endpoints at ±5 m/s. The signed number below continues beyond the scale. In flight, **Vertical Δv** also indicates a change from the starting velocity. The marker disappears and the readout shows a dash when an estimate is unavailable.
 
-GPS fixes anchor the position and can correct a calibrated horizontal estimate. An IMU impulse is required to start the velocity arrow. When an airborne change in velocity no longer has recent inertial support, the arrow disappears. Standard Safari and Chrome use inertial sensors for the vertical estimate. A native host can supply barometer readings through `navigator.barometer.watchPressure` and `clearWatch`. A sustained pressure trend can establish a vertical speed even when starting during a steady climb or descent. The status shows **IMU + baro** when pressure contributes.
+GPS fixes anchor the position. With ground calibration and a known true heading, the app can also use the horizontal velocity estimate between fixes. After a loss of the sensor heading reference, set HDG from the aircraft instrument again. An IMU impulse is required to start the velocity arrow. When an airborne change in velocity no longer has recent inertial support, the arrow disappears. Standard Safari and Chrome use inertial sensors for the vertical estimate. A native host can supply barometer readings through `navigator.barometer.watchPressure` and `clearWatch`. A sustained pressure trend can establish a vertical speed even when starting during a steady climb or descent. The status shows **IMU + baro** when pressure contributes.
 
 The app processes motion samples as the browser delivers them and uses each sample’s timestamp. The horizontal filter averages samples in blocks of about 140 ms (roughly seven block updates per second). A new velocity arrow requires a consistent acceleration across multiple blocks.
 
 ### Interactive Compass Controls
 
-The compass supports intuitive drag-based heading selection:
-
-- **Drag anywhere on the canvas** to rotate the compass heading
-- **Drag direction determines rotation** based on position relative to center:
-  - **Top area**: Drag left = counter-clockwise, right = clockwise
-  - **Bottom area**: Drag left = clockwise, right = counter-clockwise  
-  - **Left area**: Drag up = clockwise, down = counter-clockwise
-  - **Right area**: Drag up = counter-clockwise, down = clockwise
-- **Visual feedback**: HDG label updates in real-time, N/S/E/W labels rotate
-- **Navigation**: The marked house rotates with the selected map heading while the aircraft stays centered
+Drag anywhere on the compass until HDG matches the aircraft instrument, then release. Subsequent turns update HDG from the new value. Open **Set up motion** to enter an exact number or change whether the instrument reads true heading.
 
 ### Theme System (Day/Night Mode)
 

@@ -13,9 +13,11 @@ function fixture() {
         clearInterval() { watchdog = null; }
     });
     const samples = [];
+    const headings = [];
     let interruptions = 0;
     const manager = new MotionSensorManager({
-        onSample: s => samples.push(s), onUnavailable: () => interruptions++
+        onSample: s => samples.push(s), onUnavailable: () => interruptions++,
+        onHeading: (heading, reset) => headings.push({ heading, reset })
     }, target);
     function emit(type, time, values) {
         now = time;
@@ -24,7 +26,7 @@ function fixture() {
         target.dispatchEvent(event);
     }
     return {
-        target, manager, samples, interruptions: () => interruptions,
+        target, manager, samples, headings, interruptions: () => interruptions,
         attitude(time, alpha, beta, gamma, absolute = false) {
             const b = beta * Math.PI / 180, g = gamma * Math.PI / 180;
             up = [-Math.cos(b) * Math.sin(g), Math.sin(b), Math.cos(b) * Math.cos(g)];
@@ -56,9 +58,13 @@ test('permission requested for both APIs in the original gesture; denied/unavail
     target.DeviceMotionEvent.requestPermission = () => { calls.push('motion'); return Promise.resolve('granted'); };
     target.DeviceOrientationEvent.requestPermission = () => { calls.push('attitude'); return Promise.resolve('denied'); };
     const result = manager.requestPermission();
-    assert.deepEqual(calls, ['motion', 'attitude']);
+    assert.deepEqual(calls, ['attitude', 'motion']);
     assert.equal(await result, false);
     target.DeviceOrientationEvent = {};
+    assert.equal(await manager.requestPermission(), true);
+    target.DeviceMotionEvent.requestPermission = () => Promise.reject(new Error('Motion denied'));
+    assert.equal(await manager.requestPermission(), true);
+    target.DeviceMotionEvent = undefined;
     assert.equal(await manager.requestPermission(), true);
     target.isSecureContext = false;
     assert.equal(await manager.requestPermission(), false);
@@ -125,7 +131,7 @@ test('flat and upright landscape mounts, Core Motion polarity, gravity consisten
     assertAxes(f.samples.at(-1), 0, 3, 2);
 });
 
-test('gaps and a changed orientation frame suppress readings until safely realigned', () => {
+test('a ground reference loss starts a local frame until a fresh ground calibration', () => {
     const f = fixture();
     f.manager.start(0);
     f.attitude(0, 0, 0, 0);
@@ -133,17 +139,19 @@ test('gaps and a changed orientation frame suppress readings until safely realig
     f.tick(2500);
     f.attitude(2510, 200, 0, 0);
     f.move(2520, 1, 0, 0);
-    assert.equal(f.samples.length, 1);
-    f.manager.calibrate(0);
+    assert.deepEqual(f.samples.map(s => s.reference), ['true', 'local']);
+    f.manager.start(0);
+    f.attitude(2525, 200, 0, 0);
     f.move(2530, 1, 0, 0);
-    assert.equal(f.samples.length, 2);
+    assert.equal(f.samples.at(-1).reference, 'true');
     f.attitude(2540, 205, 0, 0, true);
     f.move(2550, 1, 0, 0);
-    assert.equal(f.samples.length, 2);
+    assert.equal(f.samples.at(-1).reference, 'local');
+    assert.equal(f.headings.filter(h => h.reset).length, 2);
     f.manager.stop();
     f.attitude(2560, 5, 0, 0);
     f.move(2570, 1, 0, 0);
-    assert.equal(f.samples.length, 2);
+    assert.equal(f.samples.length, 4);
 });
 
 test('body-fixed bias stays constant for estimators after yaw, pitch and roll', () => {
@@ -164,6 +172,23 @@ test('body-fixed bias stays constant for estimators after yaw, pitch and roll', 
     assert.ok(Math.abs(f.samples.at(-1).up - bias.up) > 0.1);
 });
 
+test('ground calibration in local axes starts at zero and compensates device bias', () => {
+    const f = fixture();
+    f.manager.start();
+    f.attitude(0, 130, 0, 0, true);
+    f.move(20, 0.1, 0.2, 0);
+    const bias = f.samples.at(-1);
+    assert.equal(bias.reference, 'local');
+    assert.ok(Math.abs(bias.heading) < 1e-8);
+    f.manager.setCalibrationBias(bias);
+    f.attitude(40, 40, 0, 0, true);
+    f.move(60, 0.1, 0.2, 0);
+    const turned = f.samples.at(-1);
+    assert.equal(turned.reference, 'local');
+    assert.ok(Math.abs(turned.heading - 90) < 1e-8);
+    assertAxes(turned, bias.east, bias.north, bias.up);
+});
+
 test('a stream of null gyro events cannot preserve relative alignment across an outage', () => {
     const f = fixture();
     f.manager.start(45);
@@ -172,10 +197,45 @@ test('a stream of null gyro events cannot preserve relative alignment across an 
     for (let t = 40; t < 3000; t += 20) f.move(t, 1, 0, 0, null);
     f.attitude(3000, 20, 0, 0);
     f.move(3020, 1, 0, 0);
-    assert.equal(f.samples.length, 1);
-    f.manager.calibrate(45);
-    f.move(3040, 1, 0, 0);
-    assert.equal(f.samples.length, 2);
+    assert.deepEqual(f.samples.map(s => s.reference), ['true', 'local']);
+    assert.ok(Math.abs(f.samples.at(-1).heading) < 1e-8);
+    assert.equal(f.headings.filter(h => h.reset).length, 1);
+});
+
+test('flat heading follows attitude without acceleration or gyro and survives motion outages', () => {
+    const f = fixture();
+    f.target.screen = { orientation: { angle: 90 } };
+    f.manager.startInFlight();
+    f.attitude(0, 100, 0, 0);
+    assert.ok(Math.abs(f.headings.at(-1).heading) < 1e-8);
+    // Motions have no usable gyro or acceleration. Fresh orientations still
+    // span the two-second outage and keep the original relative reference.
+    for (let t = 100; t <= 3000; t += 100) {
+        f.attitude(t, 100 - t / 100, 0, 0);
+        f.move(t + 10, null, null, null, null);
+    }
+    assert.equal(f.samples.length, 0);
+    assert.equal(f.headings.filter(h => h.reset).length, 0);
+    assert.ok(Math.abs(f.headings.at(-1).heading - 30) < 1e-8);
+    f.tick(3400);
+    assert.deepEqual(f.headings.at(-1), { heading: null, reset: false });
+    f.attitude(3500, 60, 0, 0);
+    assert.ok(Math.abs(f.headings.at(-1).heading - 40) < 1e-8);
+    f.tick(6000);
+    f.attitude(6010, 172, 0, 0, true);
+    assert.equal(f.headings.filter(h => h.reset).length, 1);
+    assert.ok(Math.abs(f.headings.at(-1).heading) < 1e-8);
+});
+
+test('unobserved rotation hides HDG until the next attitude in the same frame', () => {
+    const f = fixture();
+    f.manager.start(355);
+    f.attitude(0, 20, 0, 0);
+    f.move(50, 0, 0, 0, 80);
+    assert.deepEqual(f.headings.at(-1), { heading: null, reset: false });
+    f.attitude(75, 10, 0, 0);
+    assert.ok(Math.abs(f.headings.at(-1).heading - 5) < 1e-8);
+    assert.equal(f.headings.filter(h => h.reset).length, 0);
 });
 
 test('flat and upright mounts report the aligned heading during a pure turn', () => {

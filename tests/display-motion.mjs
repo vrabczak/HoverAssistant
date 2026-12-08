@@ -165,7 +165,6 @@ test('airborne compass keeps the nose up, omits GPS, and distinguishes relative 
             light = daytime;
             display.updateThemeColors();
             display.setInFlightFrame(true, 90);
-            display.onHeadingChange(11);
             assert.equal(heading.textContent, '—');
             display.setMotionTrend({ ...motion, relative: true });
             calls.length = 0;
@@ -258,6 +257,63 @@ test('resize keeps one compass drag handler and destroy removes all input and re
     }
 });
 
+test('drag aligns from the displayed heading across north and holds its preview through sensor updates', async () => {
+    const { display, canvas } = createScene();
+    const headingElement = {};
+    globalThis.document = {
+        getElementById: id => id === 'hover-display' ? canvas : id === 'heading-value' ? headingElement : null,
+        documentElement: { classList: { contains: () => false } }
+    };
+    globalThis.window = new EventTarget();
+    globalThis.requestAnimationFrame = () => 1;
+    globalThis.cancelAnimationFrame = () => {};
+    const selections = [];
+    display.onManualHeadingChange = chosen => selections.push(chosen);
+    const mouse = (type, x) => canvas.dispatchEvent(Object.assign(new Event(type), { clientX: x, clientY: 100 }));
+    const touch = (type, x) => canvas.dispatchEvent(Object.assign(new Event(type), {
+        touches: x == null ? [] : [{ clientX: x, clientY: 100 }]
+    }));
+    try {
+        await display.init();
+        display.setInFlightFrame(true, 38, null, 358);
+        mouse('mousedown', 200);
+        mouse('mousemove', 180);
+        assert.equal(headingElement.textContent, '2°');
+        display.setInFlightFrame(true, 40, null, 0);
+        assert.equal(headingElement.textContent, '2°');
+        mouse('mousemove', 160);
+        assert.equal(headingElement.textContent, '6°');
+        assert.deepEqual(selections, []);
+        mouse('mouseup', 160);
+        assert.deepEqual(selections, [6]);
+        assert.equal(headingElement.textContent, '6°');
+        display.setInFlightFrame(true, 45, null, 11);
+        assert.equal(headingElement.textContent, '11°');
+
+        touch('touchstart', 160);
+        touch('touchmove', 140);
+        assert.equal(headingElement.textContent, '15°');
+        touch('touchcancel');
+        assert.equal(headingElement.textContent, '11°');
+        assert.deepEqual(selections, [6]);
+        display.setSelectedHeading(0);
+        display.setInFlightFrame(true, 0);
+        touch('touchstart', 140);
+        touch('touchmove', 150);
+        touch('touchend');
+        assert.deepEqual(selections, [6, 358]);
+        assert.equal(headingElement.textContent, '358°');
+        display.setInFlightFrame(false);
+        assert.equal(headingElement.textContent, '0°');
+    } finally {
+        display.destroy();
+        delete globalThis.requestAnimationFrame;
+        delete globalThis.cancelAnimationFrame;
+        delete globalThis.window;
+        delete globalThis.document;
+    }
+});
+
 test('a same-location mark appears immediately, then home moves linearly through five metres and stays inside the rim', () => {
     const { display, calls } = createScene();
     const current = { latitude: 50, longitude: 15 };
@@ -316,6 +372,44 @@ test('GPS home switches between the north-up inset and true-heading body compass
             near((y - 200) / d, dy);
             near(calls.find(([fn]) => fn === 'rotate')[1], Math.PI / 2);
         }
+        // A ground-calibrated velocity stays nose-up; the card can use magnetic
+        // north while the GPS home uses a separately known true heading.
+        display.setInFlightFrame(false, 180, 90, 0);
+        display.setMotionTrend(trend(0, 1));
+        calls.length = 0;
+        display.draw();
+        assert.equal(headingElement.textContent, '0°');
+        const [, , nx, ny] = calls.find(([fn, text]) => fn === 'fillText' && text === 'N');
+        near(nx, 200);
+        assert.ok(ny < 200);
+        assert.ok(homeCenter(calls, display.compassRadius)[0] < 200);
+        near(calls.find(([fn]) => fn === 'rotate')[1], Math.PI / 2);
+        display.setInFlightFrame(false, 180, null, 0);
+        calls.length = 0;
+        display.draw();
+        assert.equal(display.homeInset.hidden, false);
+        assert.equal(homeCenter(calls, display.compassRadius), null);
+        display.setInFlightFrame(false, null, null, 275);
+        calls.length = 0;
+        display.draw();
+        assert.equal(headingElement.textContent, '275°');
+        assert.equal(display.homeInset.hidden, false);
+        assert.equal(homeCenter(calls, display.compassRadius), null);
+        // A temporary ground-session attitude outage keeps the aircraft frame active.
+        display.setSelectedHeading(217);
+        display.setInFlightFrame(false, 180, 90, 75, true);
+        display.setMotionTrend(trend(0, 1));
+        display.setInFlightFrame(false, null, null, null, true);
+        display.setMotionTrend(trend(0, 1));
+        calls.length = 0;
+        display.draw();
+        assert.equal(headingElement.textContent, '—');
+        assert.ok(calls.some(([fn, label]) => fn === 'fillText' && label === 'F'));
+        assert.equal(display.motionTrend, null);
+        assert.equal(display.homeInset.hidden, false);
+        assert.equal(homeCenter(calls, display.compassRadius), null);
+        display.setInFlightFrame(false);
+        assert.equal(headingElement.textContent, '217°');
         display.setInFlightFrame(true, 180, null);
         calls.length = inset.calls.length = 0;
         display.isInitialized = true;

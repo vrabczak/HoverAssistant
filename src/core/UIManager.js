@@ -43,7 +43,7 @@ export class UIManager {
             motionFlight: document.getElementById('motion-flight'),
             motionAlign: document.getElementById('motion-align'),
             headingInput: document.getElementById('calibration-heading'),
-            followHeading: document.getElementById('follow-heading'),
+            headingTrue: document.getElementById('heading-true'),
             trendValue: document.getElementById('trend-value'),
             verticalValue: document.getElementById('vertical-value'),
             verticalGauge: document.getElementById('vertical-gauge'),
@@ -80,6 +80,10 @@ export class UIManager {
      */
     setupEventListeners() {
         const el = this.elements;
+        const headingEntry = () => ({
+            heading: el.headingInput.valueAsNumber % 360,
+            isTrue: el.headingTrue.checked
+        });
         el.motionButton.addEventListener('click', () => this.emit('ui:motion-setup'));
         el.motionFlight.addEventListener('click', () => {
             el.motionModal.classList.add('hidden');
@@ -88,7 +92,7 @@ export class UIManager {
         el.motionAlign.addEventListener('click', () => {
             if (!el.headingInput.reportValidity()) return;
             el.motionModal.classList.add('hidden');
-            this.emit('ui:align-heading', el.headingInput.valueAsNumber % 360);
+            this.emit('ui:align-heading', headingEntry());
         });
         el.motionCancel.addEventListener('click', () => el.motionModal.classList.add('hidden'));
         el.motionOff.addEventListener('click', () => {
@@ -99,8 +103,7 @@ export class UIManager {
             event.preventDefault();
             if (!el.motionForm.reportValidity()) return;
             el.motionModal.classList.add('hidden');
-            this.emit('ui:calibrate', { heading: el.headingInput.valueAsNumber % 360,
-                follow: el.followHeading.checked });
+            this.emit('ui:calibrate', headingEntry());
         });
         // Mark button
         this.elements.markButton.addEventListener('click', () => {
@@ -201,11 +204,10 @@ export class UIManager {
         this.elements.bearingValue.textContent = distance < 0.1 ? '—' : `${Math.round(bearing) % 360}°`;
     }
 
-    showMotionSetup(heading, active, follow, canAlign = false) {
+    showMotionSetup(heading, active, isTrue = false) {
         this.elements.motionOff.hidden = !active;
-        this.elements.motionAlign.hidden = !canAlign;
-        this.elements.followHeading.checked = Boolean(follow);
-        this.elements.headingInput.value = String(Math.round(heading) % 360);
+        this.elements.headingTrue.checked = isTrue;
+        this.elements.headingInput.value = Number.isFinite(heading) ? String(Math.round(heading) % 360) : '';
         this.elements.motionModal.classList.remove('hidden');
         this.elements.headingInput.focus();
     }
