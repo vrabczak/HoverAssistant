@@ -3,7 +3,8 @@ import test from 'node:test';
 import { fromLocalMeters, LocalPosition, toLocalMeters } from '../src/core/LocalPosition.js';
 import { GPSManager } from '../src/core/GPSManager.js';
 import { HoverAssistant } from '../src/core/HoverAssistant.js';
-import { HorizontalVelocity } from '../src/core/HorizontalVelocity.js';
+import { DisplayManager } from '../src/core/DisplayManager.js';
+import { GPSVelocityTracker, HorizontalVelocity } from '../src/core/HorizontalVelocity.js';
 import { VerticalTrend } from '../src/core/VerticalTrend.js';
 import { ForwardHistory, PILOT_FORWARD_OFFSET_M } from '../src/core/AircraftGeometry.js';
 
@@ -56,6 +57,7 @@ test('bearing to the mark subtracts the fixed east declination and wraps through
 test('mark refreshes a stale fix without silently moving the reference to a later time', async () => {
     const app = Object.create(HoverAssistant.prototype);
     app.vertical = new VerticalTrend();
+    app.gpsVelocity = new GPSVelocityTracker();
     app.position = new LocalPosition();
     app.position.correct({ ...origin, timestamp: Date.now() - 15000 }, false);
     app.gpsManager = { isActive: () => true,
@@ -72,7 +74,7 @@ test('mark refreshes a stale fix without silently moving the reference to a late
 
 test('the most recent pilot entry anchors the next attitude and survives a brief interruption', () => {
     const app = Object.assign(Object.create(HoverAssistant.prototype), {
-        mode: 'hybrid', velocity: new HorizontalVelocity(),
+        mode: 'hybrid', velocity: new HorizontalVelocity(), gpsVelocity: new GPSVelocityTracker(),
         motionLive: true, measuredHeading: null, pendingHeading: null, headingOffset: null,
         horizontal: { updatePosition() {}, startInFlight() {} }, vertical: { startInFlight() {} },
         position: new LocalPosition(), displayManager: { setInFlightFrame() {} }
@@ -128,7 +130,7 @@ function session(t) {
     return { app, writes, pose, gpsStart, advance(ms) { time += ms; } };
 }
 
-test('GPS is the default and uses the reported speed and track independently of position changes and HDG', async t => {
+test('GPS is the default and keeps the reported speed and track through one position jump and HDG change', async t => {
     const { app, advance, pose, gpsStart } = session(t);
     assert.equal(app.mode, 'gps');
     await app.startSession();
@@ -160,6 +162,46 @@ test('GPS is the default and uses the reported speed and track independently of 
     assert.ok(!app.displayManager.trend?.active);
     assert.ok(!Number.isFinite(app.uiManager.horizontal?.speed));
 });
+
+for (const mode of ['gps', 'hybrid']) {
+    test(`${mode} arrow follows sideways and backward travel when the reported track stays forward`, async t => {
+        const { app, advance, pose } = session(t);
+        document.getElementById = () => null;
+        const display = app.displayManager = new DisplayManager();
+        await app.setMode(mode);
+        await app.startSession();
+        const speed = 1.4;
+        let east = 0, north = 0;
+        // The phone keeps pointing east (084.5° magnetic) throughout all four legs.
+        for (const [leg, de, dn, dx, dy] of [
+            ['forward', 1, 0, 0, -1], ['right', 0, -1, 1, 0],
+            ['backward', -1, 0, 0, 1], ['left', 0, 1, -1, 0]
+        ]) {
+            for (let second = 0; second < 8; second++) {
+                for (let i = 0; i < 50; i++) {
+                    advance(20);
+                    pose(0, 84.5);
+                    app.motion.handleMotion({
+                        timeStamp: performance.now(), acceleration: { x: 0, y: 0, z: 0 },
+                        accelerationIncludingGravity: { x: 0, y: 0, z: 9.81 },
+                        rotationRate: { alpha: 0, beta: 0, gamma: 0 }
+                    });
+                }
+                east += de * speed;
+                north += dn * speed;
+                app.gpsManager.onPositionSuccess({ timestamp: Date.now(),
+                    coords: { ...fromLocalMeters(origin, east, north), speed, heading: 90, accuracy: 3 } });
+                app.refresh();
+            }
+            assert.equal(app.indicatedHeading(), 84.5);
+            assert.match(app.uiManager.status, mode === 'hybrid' ? /^Hybrid/ : /^GPS/);
+            const arrow = display.motionTrend;
+            assert.ok(arrow?.geographic && Math.abs(arrow.speed - speed) < 0.05, leg);
+            const { x, y } = display.toScreenVector(arrow.east, arrow.north, display.mapHeading);
+            assert.ok(Math.hypot(x - dx * speed, y - dy * speed) < 0.1, `${leg} arrow at (${x}, ${y})`);
+        }
+    });
+}
 
 test('GPS altitude survives denied motion permission and clears on poor accuracy, errors or entry to INS', async t => {
     const { app, advance } = session(t);
@@ -285,7 +327,7 @@ function aircraft(t) {
     const poses = new ForwardHistory();
     const trend = { east: 0, north: 1, active: true, quality: 'good', calibration: 'calibrated' };
     const app = Object.assign(Object.create(HoverAssistant.prototype), {
-        mode: 'hybrid', velocity: new HorizontalVelocity(),
+        mode: 'hybrid', velocity: new HorizontalVelocity(), gpsVelocity: new GPSVelocityTracker(),
         motionLive: true, measuredHeading: null, pendingHeading: null, headingOffset: null, biasApplied: true,
         motion: { forwardAt: stamp => poses.at(stamp), rotationalVelocityAt: () => ({ east: 0, north: 0 }), stop() {} },
         horizontal: { updateMotion: () => trend, getState: () => trend, reset() {} },
@@ -362,43 +404,53 @@ test('a CG mark stays fixed during yaw, pitch and roll, including GPS delivered 
     assert.equal(app.uiManager.reference, 'CG');
 });
 
-test('a moving GPS antenna during steady yaw reports no drift at the CG, including delayed velocity fixes', t => {
-    let time = 50000;
-    t.mock.method(performance, 'now', () => time);
-    t.mock.method(Date, 'now', () => performance.timeOrigin + time);
-    t.mock.method(HoverAssistant.prototype, 'init', () => {});
-    globalThis.window = Object.assign(new EventTarget(), { performance, setInterval() {}, clearInterval() {} });
-    t.after(() => { delete globalThis.window; });
-    const app = new HoverAssistant();
-    app.uiManager = { updateGPSStatus() {}, enableMarkButton() {} };
-    app.displayManager = { setInFlightFrame() {} };
-    app.refresh = () => {};
-    app.mode = 'hybrid';
-    app.motionLive = app.inFlight = true;
-    app.horizontal.startInFlight(time);
-    app.vertical.startInFlight(time);
-    app.motion.startInFlight();
+async function checkTurningVelocity(t, mode, cgEast, stuckTrack = false) {
+    const { app, advance, pose } = session(t);
+    await app.setMode(mode);
+    await app.startSession();
     app.setAircraftHeading(84.5); // Nose initially points east.
     const omega = 0.4, degrees = 180 / Math.PI, arm = PILOT_FORWARD_OFFSET_M;
     for (let ms = 0; ms <= 5000; ms += 20) {
-        time = 50000 + ms;
-        app.motion.handleOrientation({ timeStamp: time, alpha: omega * ms / 1000 * degrees, beta: 0, gamma: 0 });
+        if (ms) advance(20);
+        pose(omega * ms / 1000 * degrees);
         const acceleration = { x: 0, y: -arm * omega ** 2, z: 0 };
-        app.motion.handleMotion({ timeStamp: time, acceleration,
+        app.motion.handleMotion({ timeStamp: performance.now(), acceleration,
             accelerationIncludingGravity: { ...acceleration, z: 9.81 },
             rotationRate: { alpha: 0, beta: 0, gamma: omega * degrees } });
         if (ms === 0 || ms % 1000) continue;
-        const delay = 250, angle = omega * (ms - delay) / 1000;
+        // The tablet travels around the CG at 1.6 m/s, plus any translation of the CG.
+        const delay = 250, seconds = (ms - delay) / 1000, angle = omega * seconds;
+        const east = cgEast - arm * omega * Math.sin(angle), north = arm * omega * Math.cos(angle);
         app.onPositionUpdate({
-            ...fix(arm * Math.cos(angle), arm * Math.sin(angle), Date.now() - delay),
-            speed: arm * omega, heading: 360 - angle * degrees
+            ...fix(cgEast * seconds + arm * Math.cos(angle), arm * Math.sin(angle), Date.now() - delay),
+            speed: Math.hypot(east, north),
+            heading: (360 + (stuckTrack ? 90 - angle * degrees : Math.atan2(east, north) * degrees)) % 360
         });
-        const velocity = app.velocity.getState(time);
-        assert.ok(velocity && velocity.speed < 0.001, 'the 1.6 m/s antenna motion is removed');
-        assert.equal(velocity.active, false);
+        app.refresh();
+        if (stuckTrack) {
+            if (ms >= 4000) {
+                assert.ok(!app.displayManager.trend?.active, 'a suspect track cannot establish CG translation');
+                assert.equal(app.velocity.getState(performance.now()), null);
+            }
+            continue;
+        }
+        if (app.hybrid) assert.match(app.uiManager.status, /^Hybrid/);
+        const arrow = app.displayManager.trend;
+        assert.ok(Math.abs(app.uiManager.horizontal.speed - Math.abs(cgEast)) < 0.001);
+        assert.ok(Math.hypot(arrow.east - cgEast, arrow.north) < 0.001);
+        assert.equal(arrow.active, cgEast !== 0);
     }
     app.motion.stop();
-});
+}
+
+for (const mode of ['gps', 'hybrid']) {
+    test(`${mode} removes the moving antenna's velocity during pure yaw with delayed fixes`,
+        t => checkTurningVelocity(t, mode, 0));
+    test(`${mode} preserves westward CG velocity during yaw with delayed fixes`,
+        t => checkTurningVelocity(t, mode, -1.2));
+    test(`${mode} suppresses a track that follows the nose during pure yaw`,
+        t => checkTurningVelocity(t, mode, 0, true));
+}
 
 test('phone and CG marks preserve their physical point across unavailable attitude and changes of alignment', async t => {
     const sim = aircraft(t), { app } = sim;

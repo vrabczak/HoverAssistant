@@ -476,7 +476,40 @@ async function run() {
             'a missing GPS track leaves speed visible without inventing a direction');
         console.log('PASS: GPS speed, independent acceleration ring, manual heading and Hybrid velocity');
 
+        // The phone points roughly east and the provider keeps reporting that
+        // same track even while the user moves south and then west.
+        // This Chromium build sends POSITION_UNAVAILABLE before each new
+        // emulation override. Supply the uninterrupted stream via watchPosition.
+        await reload();
+        await evaluate(`navigator.geolocation.watchPosition = success => {
+            window.walkFix = (east, north) => success({ timestamp: Date.now() - 50, coords: {
+                latitude: 50 + north / 111229, longitude: 14 + east / 71696,
+                accuracy: 3, speed: 1.25, heading: 95.5
+            } });
+            return 1;
+        }; void 0`);
+        await startTracking();
+        await evaluate('window.fixtureCompass=40'); // Plus the saved 50° offset.
+        await expectHeading(90);
+        await delay(250);
+        for (const mode of ['gps', 'hybrid']) {
+            if (mode === 'hybrid') await switchMode(mode);
+            for (let i = 0; i <= 6; i++) {
+                if (i) await delay(800);
+                await evaluate(`window.walkFix(${mode === 'gps' ? 0 : -i}, ${mode === 'gps' ? -i : -6})`);
+            }
+            await waitFor(async () => {
+                const arrow = await velocityPaint();
+                const status = await text('motion-status');
+                return status.includes('track from positions') && (mode === 'gps'
+                    ? arrow.x > 4 && Math.abs(arrow.y) < 3
+                    : status.includes('Hybrid') && arrow.y > 4 && Math.abs(arrow.x) < 3);
+            }, mode + ' shows actual travel despite a stuck forward track');
+        }
+        console.log('PASS: GPS rightward and Hybrid rearward arrows with a fixed forward track');
+
         // The correction from 40°M to 90°M is a saved +50° offset, independent of the next startup pose.
+        await fix(0, 3, 0); // Refresh the emulated location after the separate walking stream.
         await reloadTracking();
         await evaluate('window.fixtureCompass=20');
         await expectHeading(70);

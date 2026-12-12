@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { gpsVelocity, HorizontalVelocity } from '../src/core/HorizontalVelocity.js';
+import { gpsVelocity, GPSVelocityTracker, HorizontalVelocity } from '../src/core/HorizontalVelocity.js';
+import { fromLocalMeters } from '../src/core/LocalPosition.js';
 import { MotionEstimator } from '../src/core/MotionEstimator.js';
 
 const near = (a, b, tolerance = 1e-8) => assert.ok(Math.abs(a - b) <= tolerance, `${a} vs ${b}`);
@@ -29,6 +30,80 @@ test('GPS speed and true track are independent of device heading and coordinate 
     }
     assert.equal(gpsVelocity(fix, 8001), null);
     assert.equal(gpsVelocity(fix, 0), null);
+});
+
+const origin = { latitude: 50, longitude: 14 };
+const movingFix = (i, east, north, extra = {}) => ({
+    ...fromLocalMeters(origin, east, north), accuracy: 3, speed: 1.2, heading: 0, timestamp: i * 1000, ...extra
+});
+
+test('a noisy sideways track corrects direction while retaining the reported speed and freshness', () => {
+    const tracker = new GPSVelocityTracker();
+    for (let i = 0; i <= 12; i++) {
+        const fix = movingFix(i, i, i % 2 ? 0.6 : -0.6);
+        const v = tracker.update(fix, null, null, fix.timestamp);
+        if (i < 4) continue;
+        assert.ok(v.active && v.positionTrack);
+        near(v.speed, 1.2);
+        near(v.east, 1.2);
+        near(v.north, 0);
+    }
+    assert.equal(tracker.getState(15001), null);
+    const next = tracker.update(movingFix(16, 16, 0), null, null, 16000);
+    assert.equal(next.north, 1.2, 'a stale baseline cannot override a new track');
+});
+
+test('position noise, a single jump and poor accuracy cannot overrule the provider', () => {
+    for (const point of [i => movingFix(i, i < 4 ? 0 : 4, 0), i => movingFix(i, 0.7 * (i % 3), 0),
+        i => movingFix(i, i, 0, { accuracy: 20 })]) {
+        const tracker = new GPSVelocityTracker();
+        for (let i = 0; i < 12; i++) {
+            const v = tracker.update(point(i), null, null, i * 1000);
+            assert.equal(v.north, 1.2);
+        }
+    }
+});
+
+test('a restored track takes effect immediately and CG fixes never extend a tablet baseline', () => {
+    const tracker = new GPSVelocityTracker();
+    const report = (i, heading, atCG) => {
+        const fix = movingFix(i, i * 1.2, 0, { heading });
+        return tracker.update(fix, atCG ? fix : null, atCG ? { east: 0, north: 0 } : null, fix.timestamp);
+    };
+    for (let i = 0; i < 3; i++) report(i, 0, false);
+    assert.equal(report(3, 0, true).north, 1.2);
+    for (let i = 4; i < 6; i++) report(i, 0, true);
+    assert.ok(report(6, 0, true).positionTrack);
+    const restored = report(7, 90, true);
+    assert.ok(restored.active && !restored.positionTrack);
+    near(restored.east, 1.2);
+    assert.equal(report(8, null, true).active, false);
+    assert.equal(report(9, 0, true).north, 1.2);
+});
+
+test('a known antenna stop can coincide with translation counteracting the four-metre arm', () => {
+    const tracker = new GPSVelocityTracker();
+    const fix = movingFix(1, 0, 0, { speed: 0, heading: null });
+    const v = tracker.update(fix, fix, { east: 1, north: 0 }, 1000);
+    assert.ok(v.active && v.atCG);
+    near(v.east, -1);
+    near(v.north, 0);
+});
+
+test('a position-derived CG course uses the antenna speed and rotation once during a turn', () => {
+    const tracker = new GPSVelocityTracker();
+    for (let i = 0; i <= 6; i++) {
+        const a = i * 0.15;
+        const rotation = { east: 0.6 * Math.cos(a), north: -0.6 * Math.sin(a) };
+        const speed = Math.hypot(1.2 + rotation.east, rotation.north);
+        const fix = movingFix(i, i * 1.2 + 4 * Math.sin(a), 4 * Math.cos(a), { speed });
+        const cg = movingFix(i, i * 1.2, 0);
+        const v = tracker.update(fix, cg, rotation, fix.timestamp);
+        if (i < 3) continue;
+        assert.ok(v.positionTrack && v.atCG);
+        near(v.east, 1.2);
+        near(v.north, 0);
+    }
 });
 
 test('aircraft motion alone never starts a velocity, but the circle responds to 0.2 m/s²', () => {

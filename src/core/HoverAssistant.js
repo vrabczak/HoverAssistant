@@ -1,6 +1,6 @@
 import { MotionEstimator } from './MotionEstimator.js';
 import { MotionSensorManager } from './MotionSensorManager.js';
-import { gpsVelocity, HorizontalVelocity } from './HorizontalVelocity.js';
+import { GPSVelocityTracker, HorizontalVelocity } from './HorizontalVelocity.js';
 import { VerticalTrend } from './VerticalTrend.js';
 import { gpsFixAtCG, LocalPosition } from './LocalPosition.js';
 import { magneticBearing, magneticToTrue, normalizeHeading, signedAngle } from './MagneticHeading.js';
@@ -34,10 +34,11 @@ export class HoverAssistant {
         this.cgAlignment = null;
         this.alignments = [];
         this.mode = 'gps';
+        this.gpsVelocity = new GPSVelocityTracker();
         this.velocity = new HorizontalVelocity();
         this.horizontal = new MotionEstimator({ onAccelerationBlock: block => {
             const alignment = this.alignments.at(-1);
-            if (!this.hasGeographicHeading() || !Number.isFinite(alignment?.offset) ||
+            if (!this.hybrid || !this.hasGeographicHeading() || !Number.isFinite(alignment?.offset) ||
                 block.timestamp - block.ms < alignment.time) return;
             this.velocity.addAcceleration({ ...block, ...rotateHorizontal(block, alignment.offset) });
         } });
@@ -234,6 +235,7 @@ export class HoverAssistant {
      */
     onGPSDisconnected() {
         console.log('GPS disconnected');
+        this.gpsVelocity.reset();
         this.velocity.reset();
         this.vertical.resetGPS();
         this.uiManager.updateGPSStatus(this.ins ? 'paused' : 'disconnected');
@@ -251,44 +253,43 @@ export class HoverAssistant {
         if (age < -1000 || age > 10000) return;
         if (!this.position.correct(position, false)) return;
         const time = position.timestamp - performance.timeOrigin;
-        const armUp = Number.isFinite(position.verticalSpeed) ? this.motion.rotationalVelocityAt(time)?.up : null;
-        this.vertical.updateGPS(position, time, armUp);
+        const arm = this.motionLive && !this.motionUnavailable ? this.motion.rotationalVelocityAt(time) : null;
+        this.vertical.updateGPS(position, time, arm?.up);
         const alignment = this.alignments?.findLast(entry => entry.time <= time);
         const forward = Number.isFinite(alignment?.offset) ? this.motion.forwardAt(time) : null;
-        if (forward) {
+        const cg = forward ? gpsFixAtCG(position, {
+            ...rotateHorizontal(forward, alignment.offset), up: forward.up
+        }) : null;
+        // Marking in GPS mode still uses the tablet. Both velocity modes
+        // can use the time-matched, unsmoothed CG fix for the track check.
+        if (this.hybrid && cg) {
             if (alignment !== this.cgAlignment || !this.cgPosition) this.cgPosition = new LocalPosition();
             this.cgAlignment = alignment;
-            const geographic = { ...rotateHorizontal(forward, alignment.offset), up: forward.up };
-            this.cgPosition.correct(gpsFixAtCG(position, geographic), Boolean(this.velocity.getState(time)?.active));
+            this.cgPosition.correct(cg, Boolean(this.velocity.getState(time)?.active));
         } else if (this.cgPosition) {
             this.cgPosition = null;
             this.cgAlignment = null;
         }
-        this.correctVelocity(position, time, alignment);
+        const rotation = arm && cg && alignment === this.alignments.at(-1)
+            ? rotateHorizontal(arm, alignment.offset) : null;
+        const gps = this.gpsVelocity.update(position, cg, rotation);
+        if (this.hybrid) this.correctVelocity(gps, time);
         if (this.needsFix) this.uiManager.updateButtonText('markButton', 'Mark Position');
         this.needsFix = false;
         this.drawPosition(true);
         this.uiManager.enableMarkButton();
     }
 
-    correctVelocity(position, time, alignment) {
-        if (!this.hybrid) return;
-        const gps = gpsVelocity(position);
-        const aligned = this.hasGeographicHeading() && Number.isFinite(alignment?.offset) &&
-            alignment === this.alignments.at(-1);
-        const arm = aligned && !this.motionUnavailable ? this.motion.rotationalVelocityAt(time) : null;
-        if (!Number.isFinite(gps?.east) || !arm || this.horizontal.getState().quality !== 'good') {
+    correctVelocity(gps, time) {
+        if (!gps?.atCG || !Number.isFinite(gps.east) || this.horizontal.getState().quality !== 'good') {
             this.velocity.reset();
             return;
         }
-        // The GPS antenna moves with the tablet. The IMU already reports
-        // acceleration at the CG, so remove the matching rotational velocity.
-        const rotation = rotateHorizontal(arm, alignment.offset);
-        this.velocity.correct(time, gps.east - rotation.east, gps.north - rotation.north);
+        this.velocity.correct(time, gps.east, gps.north);
     }
 
     currentCG() {
-        if (!this.motionLive || !this.cgPosition || !this.hasGeographicHeading() ||
+        if (!this.hybrid || !this.motionLive || !this.cgPosition || !this.hasGeographicHeading() ||
             this.cgAlignment !== this.alignments.at(-1)) return null;
         return this.cgPosition.getPosition();
     }
@@ -490,8 +491,7 @@ export class HoverAssistant {
     }
 
     showAircraftTrends(horizontal, vertical, status) {
-        const fix = !this.needsFix && this.gpsManager.isActive() ? this.position.fix : null;
-        const gps = gpsVelocity(fix);
+        const gps = !this.needsFix && this.gpsManager.isActive() ? this.gpsVelocity.getState() : null;
         const filtered = gps && this.hybrid && this.hasGeographicHeading() && horizontal
             ? this.velocity.getState(performance.now()) : null;
         const acceleration = Number.isFinite(this.measuredHeading) ? horizontal?.acceleration : null;
@@ -506,6 +506,9 @@ export class HoverAssistant {
             source += ' · checking velocity';
         } else if (trend.speed > 0 && !trend.active) {
             source += ' · track uncertain';
+        } else if (gps.active) {
+            source += gps.atCG ? ' · CG speed' : ' · tablet speed';
+            if (gps.positionTrack) source += ' · track from positions';
         }
         if (this.indicatedHeading() === null) source += ' · Set HDG';
         if (vertical?.source === 'conflict') source += ' · VS uncertain';
@@ -671,6 +674,9 @@ export class HoverAssistant {
         const last = history.at(-1);
         if ((last?.offset ?? null) === offset || (last && time < last.time)) return false;
         history.push({ time, offset });
+        // A new HDG offset moves the modeled CG relative to the antenna.
+        // Never interpret that discontinuity as geographic travel.
+        this.gpsVelocity.clearHistory();
         this.velocity.reset();
         // Keep the entry covering the oldest fix accepted by onPositionUpdate.
         while (history.length > 1 && history[1].time < time - 11000) history.shift();
@@ -685,7 +691,7 @@ export class HoverAssistant {
     }
 
     hasGeographicHeading() {
-        return this.hybrid &&
+        return !this.ins &&
             Number.isFinite(this.headingOffset) && Number.isFinite(this.measuredHeading);
     }
 
@@ -709,6 +715,7 @@ export class HoverAssistant {
 
     showStaleFix(status = 'stale') {
         this.needsFix = true;
+        this.gpsVelocity.reset();
         this.velocity.reset();
         this.vertical.resetGPS(true);
         this.uiManager.updateGPSStatus(status);

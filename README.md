@@ -49,7 +49,7 @@ A single-page web application that shows a helicopter’s estimated position rel
 
 | Mode | Horizontal velocity | Vertical speed | Position reference |
 |---|---|---|---|
-| **GPS** | Speed and track reported by the browser | GPS and optional barometer | Tablet |
+| **GPS** | GPS velocity corrected for rotation when available | GPS and optional barometer | Tablet |
 | **INS** | Short-term speed estimate from rest using motion sensors | IMU and optional barometer | Location paused |
 | **Hybrid** | GPS velocity and inertial acceleration combined by a Kalman filter | GPS, IMU and optional barometer | Aircraft center of gravity (CG) when available, otherwise tablet |
 
@@ -75,11 +75,15 @@ For a CG mark, choose **Hybrid**, verify HDG and wait for a fresh fix with valid
 
 ### GPS and Hybrid horizontal velocity
 
-**GPS** uses the browser’s `coords.speed` in m/s and `coords.heading` for the tablet’s track relative to true north. The app reads these directly, without estimating speed from successive positions. The helicopter can point in a different direction from its track.
+**GPS** uses the browser’s `coords.speed` in m/s and `coords.heading` for the tablet’s track relative to true north. The compass supplies HDG independently. With the phone pointing in a fixed direction, the arrow can point forward, sideways or backward.
 
-**Hybrid** uses a Kalman filter to combine GPS velocity with horizontal acceleration from the inertial measurement unit (IMU). The filter estimates velocity at the CG once HDG is aligned and the app can correct for the tablet’s motion during turns at the time of the GPS fix. Until then, the app shows the tablet’s GPS velocity when available.
+In **both GPS and Hybrid**, the app subtracts the rotational velocity of the tablet 4 m ahead of the center of gravity when it has HDG, orientation and rotation data at the time of the fix. The arrow and speed then refer to the CG. A turn about a stationary CG should produce no arrow. The motion status shows **CG speed** or **tablet speed** to indicate the reference for a moving fix. This is separate from the position reference used for marking.
 
-Both modes require fresh GPS velocity. A missing or invalid speed, a location error or a fix older than three seconds clears the speed and arrow. In GPS, a reported stop reads **0.0 m/s**. The arrow stays hidden at rest, when track is missing or when the filtered direction is uncertain.
+The app checks for a stuck track against recent positions in the same reference frame. **Track from positions** means that at least four fixes over 2.5–8 seconds show consistent travel that differs from the reported velocity direction by at least 60°. Both halves of that path must agree with the reported speed after accounting for rotation. This check can take several seconds at walking speed and may be inconclusive with poor GPS accuracy. Until there is enough evidence, the arrow uses the reported track. A single position jump cannot establish a new direction.
+
+**Hybrid** feeds the same CG velocity into a Kalman filter with horizontal acceleration from the inertial measurement unit (IMU). When the filter lacks a usable motion reference, the app falls back to the GPS estimate.
+
+Both modes require fresh GPS velocity. A missing or invalid speed, a location error or a fix older than three seconds clears the speed and arrow. The arrow stays hidden at rest, when track is missing or when the filtered direction is uncertain. If rotation accounts for the tablet speed while the CG positions remain clustered and the reported track implies substantial translation, the app suppresses the conflicting velocity.
 
 The browser chooses its location sources and provides no accuracy value for speed or track. The filter uses assumed noise levels and estimates acceleration bias on each horizontal axis. Its direction check cannot guarantee a particular accuracy. The three-second limit and filter parameters need validation on the intended device.
 
