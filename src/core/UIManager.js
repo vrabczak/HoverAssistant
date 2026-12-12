@@ -1,3 +1,7 @@
+const FPM_PER_MPS = 60 / 0.3048;
+const GAUGE_TOP_FPM = 200;
+const GAUGE_BOTTOM_FPM = -1000;
+
 /**
  * UIManager - Handles user interface interactions and updates
  */
@@ -15,7 +19,6 @@ export class UIManager {
         try {
             this.cacheElements();
             this.setupEventListeners();
-            this.showPermissionModal();
 
             this.isInitialized = true;
             console.log('UIManager initialized');
@@ -32,25 +35,26 @@ export class UIManager {
         this.elements = {
             // Buttons
             markButton: document.getElementById('mark-button'),
-            grantPermissionButton: document.getElementById('grant-permission'),
-            denyPermissionButton: document.getElementById('deny-permission'),
             closeErrorButton: document.getElementById('close-error'),
-            motionButton: document.getElementById('motion-setup'),
-            motionModal: document.getElementById('motion-modal'),
-            motionForm: document.getElementById('motion-form'),
-            motionCancel: document.getElementById('motion-cancel'),
-            motionOff: document.getElementById('motion-off'),
-            motionFlight: document.getElementById('motion-flight'),
-            walkTest: document.getElementById('walk-test'),
-            motionAlign: document.getElementById('motion-align'),
+            menuButton: document.getElementById('menu-button'),
+            menu: document.getElementById('menu'),
+            menuClose: document.getElementById('menu-close'),
+            menuStart: document.getElementById('menu-start'),
+            startTracking: document.getElementById('start-tracking'),
+            modeLabel: document.getElementById('mode-label'),
+            modeDescription: document.getElementById('mode-description'),
+            motionCalibrate: document.getElementById('motion-calibrate'),
             headingInput: document.getElementById('calibration-heading'),
+            headingDown: document.getElementById('heading-down'),
+            headingUp: document.getElementById('heading-up'),
+            headingReset: document.getElementById('heading-reset'),
+            headingOffset: document.getElementById('heading-offset'),
+            headingHint: document.getElementById('heading-hint'),
             trendValue: document.getElementById('trend-value'),
             verticalValue: document.getElementById('vertical-value'),
             verticalGauge: document.getElementById('vertical-gauge'),
-            motionReadout: document.getElementById('motion-readout'),
             accelerationValue: document.getElementById('acceleration-value'),
             horizontalLabel: document.getElementById('horizontal-label'),
-            verticalLabel: document.getElementById('vertical-label'),
             motionStatus: document.getElementById('motion-status'),
 
             // Status indicators
@@ -62,7 +66,6 @@ export class UIManager {
             bearingValue: document.getElementById('bearing-value'),
 
             // Modals
-            permissionModal: document.getElementById('permission-modal'),
             errorModal: document.getElementById('error-modal'),
             errorMessage: document.getElementById('error-message')
         };
@@ -80,67 +83,53 @@ export class UIManager {
      */
     setupEventListeners() {
         const el = this.elements;
-        const headingEntry = () => ({ heading: el.headingInput.valueAsNumber % 360 });
-        el.motionButton.addEventListener('click', () => this.emit('ui:motion-setup'));
-        el.motionFlight.addEventListener('click', () => {
-            el.motionModal.classList.add('hidden');
-            this.emit('ui:motion-flight');
+        this.modeButtons = el.menu.querySelectorAll('[data-mode]');
+        el.menuButton.addEventListener('click', () => this.showMenu());
+        el.menuClose.addEventListener('click', () => el.menu.close());
+        el.menu.addEventListener('click', event => {
+            if (event.target === el.menu) el.menu.close();
         });
-        el.walkTest.addEventListener('click', () => {
-            el.motionModal.classList.add('hidden');
-            this.emit('ui:walk-test');
+        for (const button of this.modeButtons) {
+            button.addEventListener('click', () => this.emit('ui:mode', { mode: button.dataset.mode }));
+        }
+        el.startTracking.addEventListener('click', () => {
+            el.menu.close();
+            this.emit('ui:start');
         });
-        el.motionAlign.addEventListener('click', () => {
-            if (!el.headingInput.reportValidity()) return;
-            el.motionModal.classList.add('hidden');
-            this.emit('ui:align-heading', headingEntry());
-        });
-        el.motionCancel.addEventListener('click', () => el.motionModal.classList.add('hidden'));
-        el.motionOff.addEventListener('click', () => {
-            el.motionModal.classList.add('hidden');
-            this.emit('ui:motion-off');
-        });
-        el.motionForm.addEventListener('submit', event => {
-            event.preventDefault();
-            if (!el.motionForm.reportValidity()) return;
-            el.motionModal.classList.add('hidden');
-            this.emit('ui:calibrate', headingEntry());
-        });
-        // Mark button
-        this.elements.markButton.addEventListener('click', () => {
-            this.emit('ui:mark');
+        el.motionCalibrate.addEventListener('click', () => {
+            el.menu.close();
+            this.emit('ui:calibrate');
         });
 
-        // Permission modal buttons
-        this.elements.grantPermissionButton.addEventListener('click', () => {
-            this.hidePermissionModal();
-            this.emit('ui:permission-granted');
-        });
-
-        this.elements.denyPermissionButton.addEventListener('click', () => {
-            this.hidePermissionModal();
-            this.emit('ui:permission-denied');
-        });
-
-        // Error modal button
-        this.elements.closeErrorButton.addEventListener('click', () => {
-            this.hideErrorModal();
-        });
-
-        // Prevent context menu on touch devices
-        document.addEventListener('contextmenu', (e) => {
-            e.preventDefault();
-        });
-
-        // Prevent zoom on double tap
-        let lastTouchEnd = 0;
-        document.addEventListener('touchend', (e) => {
-            const now = (new Date()).getTime();
-            if (now - lastTouchEnd <= 300) {
-                e.preventDefault();
+        const input = el.headingInput;
+        const hint = el.headingHint.textContent;
+        input.addEventListener('focus', () => input.select());
+        input.addEventListener('input', () => {
+            const message = input.validity.valid ? hint : 'Enter a heading from 0° to 360°.';
+            if (el.headingHint.textContent !== message) el.headingHint.textContent = message;
+            if (input.validity.valid && Number.isFinite(input.valueAsNumber)) {
+                this.emit('ui:align-heading', { heading: input.valueAsNumber % 360 });
             }
-            lastTouchEnd = now;
-        }, false);
+        });
+        input.addEventListener('blur', () => {
+            if (el.headingHint.textContent !== hint) el.headingHint.textContent = hint;
+            this.renderHeadingInput();
+        });
+        input.addEventListener('keydown', event => {
+            if (event.key === 'Enter') input.blur();
+        });
+        const stepHeading = delta => {
+            input.blur();
+            this.emit('ui:align-heading', { heading: ((this.heading ?? 0) + delta + 360) % 360 });
+        };
+        el.headingDown.addEventListener('click', () => stepHeading(-1));
+        el.headingUp.addEventListener('click', () => stepHeading(1));
+        el.headingReset.addEventListener('click', () => {
+            input.blur();
+            this.emit('ui:reset-heading');
+        });
+        el.markButton.addEventListener('click', () => this.emit('ui:mark'));
+        el.closeErrorButton.addEventListener('click', () => this.hideErrorModal());
     }
 
     /**
@@ -178,8 +167,9 @@ export class UIManager {
                 }
                 break;
 
+            case 'paused':
             case 'disconnected':
-                statusElement.textContent = 'GPS: Disconnected';
+                statusElement.textContent = status === 'paused' ? 'GPS: Paused' : 'GPS: Disconnected';
                 accuracyElement.textContent = 'Accuracy: --';
                 break;
 
@@ -205,40 +195,67 @@ export class UIManager {
         this.elements.bearingValue.textContent = distance < 0.1 ? '—' : `${Math.round(bearing) % 360}°`;
     }
 
-    showMotionSetup(heading, active) {
-        this.elements.motionOff.hidden = !active;
-        this.elements.headingInput.value = Number.isFinite(heading) ? String(Math.round(heading) % 360) : '';
-        this.elements.motionModal.classList.remove('hidden');
-        this.elements.headingInput.focus();
+    showMenu() {
+        this.renderHeadingInput();
+        this.elements.menu.showModal();
     }
 
-    showTrends(horizontal, vertical, status, inFlight = false, walkTest = false) {
-        const horizontalValid = horizontal?.active && horizontal.observed !== false;
-        const horizontalText = horizontalValid || (walkTest && horizontal?.observed)
+    updateMenu(mode, tracking) {
+        const el = this.elements;
+        for (const button of this.modeButtons) {
+            const active = button.dataset.mode === mode;
+            button.setAttribute('aria-pressed', String(active));
+            if (active) el.modeLabel.textContent = button.textContent;
+        }
+        el.modeDescription.textContent = {
+            ins: 'Motion sensors and optional barometer. GPS is paused. Hold still for a second to calibrate.',
+            hybrid: 'GPS, motion sensors and optional barometer. To calibrate, stay still on the ground for 4 seconds.',
+            gps: 'Uses GPS speed and track. Vertical speed also uses the barometer when available.'
+        }[mode];
+        el.menuStart.hidden = tracking;
+        el.motionCalibrate.hidden = !tracking || mode === 'gps';
+    }
+
+    updateHeading(heading, offset, compassReady) {
+        const el = this.elements;
+        this.heading = heading;
+        if (el.menu.open && document.activeElement !== el.headingInput) this.renderHeadingInput();
+        const degrees = Math.round(offset * 10) / 10;
+        const label = compassReady ? 'Offset ' : 'Saved offset ';
+        const value = label + (degrees > 0 ? '+' : '') + degrees + '°';
+        if (el.headingOffset.textContent !== value) el.headingOffset.textContent = value;
+    }
+
+    renderHeadingInput() {
+        const input = this.elements.headingInput;
+        const value = Number.isFinite(this.heading) ? String(Math.round(this.heading * 10) / 10 % 360) : '';
+        if (input.value !== value || input.validity.badInput) input.value = value;
+    }
+
+    showTrends(horizontal, vertical, status, inFlight = false, ins = false) {
+        const horizontalValid = (horizontal?.active || horizontal?.geographic) &&
+            horizontal.observed !== false && Number.isFinite(horizontal.speed);
+        const horizontalText = horizontalValid || (ins && horizontal?.observed)
             ? `${horizontal.speed.toFixed(1)} m/s` : '—';
-        const available = vertical?.quality === 'good' && vertical.observed !== false && Number.isFinite(vertical.speed);
-        const relativeVertical = inFlight && vertical?.relative !== false;
+        // A change from an unknown starting speed cannot position the marker.
+        const available = vertical?.quality === 'good' && vertical.observed !== false &&
+            !(vertical.relative ?? inFlight) && Number.isFinite(vertical.speed);
         const acceleration = horizontal?.acceleration;
         const accelerationText = acceleration && Number.isFinite(acceleration.east) && Number.isFinite(acceleration.north)
             ? `${Math.hypot(acceleration.east, acceleration.north).toFixed(1)} m/s²` : '—';
         const gauge = this.elements.verticalGauge;
-        this.elements.motionReadout.dataset.relative = String(inFlight);
-        this.elements.verticalValue.dataset.relative = gauge.dataset.relative = String(relativeVertical);
         gauge.dataset.available = String(available);
         let verticalText = '—';
         if (available) {
-            const speed = vertical.speed;
-            const magnitude = Math.abs(speed).toFixed(1);
-            const sign = magnitude === '0.0' ? '' : (speed > 0 ? '+' : '−');
-            verticalText = `${sign}${magnitude} m/s`;
-            const scaleLimit = 5;
-            const scaled = Math.max(-1, Math.min(1, speed / scaleLimit));
-            gauge.style.setProperty('--level', `${50 - 50 * scaled}%`);
+            const fpm = Math.round(vertical.speed * FPM_PER_MPS);
+            const sign = fpm === 0 ? '' : (fpm > 0 ? '+' : '−');
+            verticalText = `${sign}${Math.abs(fpm)} ft/min`;
+            const fraction = (GAUGE_TOP_FPM - fpm) / (GAUGE_TOP_FPM - GAUGE_BOTTOM_FPM);
+            gauge.style.setProperty('--level', `${100 * Math.max(0, Math.min(1, fraction))}%`);
         }
         for (const [element, value] of [
-            [this.elements.horizontalLabel, walkTest ? 'Walking speed' : inFlight ? 'Uncalibrated Δv' : 'Horizontal speed'],
+            [this.elements.horizontalLabel, ins ? 'INS speed' : 'Horizontal speed'],
             [this.elements.accelerationValue, accelerationText],
-            [this.elements.verticalLabel, relativeVertical ? 'Vertical Δv' : 'Vertical trend'],
             [this.elements.trendValue, horizontalText],
             [this.elements.verticalValue, verticalText], [this.elements.motionStatus, status]]) {
             if (element.textContent !== value) element.textContent = value;
@@ -268,23 +285,10 @@ export class UIManager {
     }
 
     /**
-     * Show permission modal
-     */
-    showPermissionModal() {
-        this.elements.permissionModal.classList.remove('hidden');
-    }
-
-    /**
-     * Hide permission modal
-     */
-    hidePermissionModal() {
-        this.elements.permissionModal.classList.add('hidden');
-    }
-
-    /**
      * Show error modal
      */
     showError(title, message) {
+        this.elements.menu.close();
         const modal = this.elements.errorModal;
         const messageElement = this.elements.errorMessage;
 

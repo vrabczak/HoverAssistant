@@ -34,6 +34,7 @@ export class SettingsManager {
             },
             ui: {
                 theme: 'dark',
+                headingOffset: 0,
                 language: 'en',
                 vibrationEnabled: true,
                 soundEnabled: false,
@@ -243,6 +244,7 @@ export class SettingsManager {
         
         return (
             validThemes.includes(settings.theme) &&
+            Number.isFinite(settings.headingOffset) && Math.abs(settings.headingOffset) <= 180 &&
             validLanguages.includes(settings.language) &&
             typeof settings.vibrationEnabled === 'boolean' &&
             typeof settings.soundEnabled === 'boolean' &&

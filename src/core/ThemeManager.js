@@ -6,7 +6,7 @@ export class ThemeManager {
     constructor() {
         this.currentTheme = 'dark'; // Default to dark theme (night mode)
         this.themeToggleButton = null;
-        this.themeIcon = null;
+        this.toggleTheme = this.toggleTheme.bind(this);
         this.eventListeners = new Map();
 
         this.init();
@@ -18,9 +18,8 @@ export class ThemeManager {
     init() {
         // Get theme toggle elements
         this.themeToggleButton = document.getElementById('theme-toggle');
-        this.themeIcon = document.querySelector('.theme-icon');
 
-        if (!this.themeToggleButton || !this.themeIcon) {
+        if (!this.themeToggleButton) {
             console.warn('Theme toggle elements not found');
             return;
         }
@@ -28,30 +27,8 @@ export class ThemeManager {
         // Load saved theme preference
         this.loadThemePreference();
 
-        // Setup event listeners
-        this.setupEventListeners();
-
-        // Apply initial theme
+        this.themeToggleButton.addEventListener('click', this.toggleTheme);
         this.applyTheme(this.currentTheme);
-
-        console.log('ThemeManager initialized with theme:', this.currentTheme);
-    }
-
-    /**
-     * Setup event listeners for theme toggle
-     */
-    setupEventListeners() {
-        this.themeToggleButton.addEventListener('click', () => {
-            this.toggleTheme();
-        });
-
-        // Handle keyboard accessibility
-        this.themeToggleButton.addEventListener('keydown', (event) => {
-            if (event.key === 'Enter' || event.key === ' ') {
-                event.preventDefault();
-                this.toggleTheme();
-            }
-        });
     }
 
     /**
@@ -91,17 +68,8 @@ export class ThemeManager {
      * @param {string} theme - 'light' or 'dark'
      */
     applyTheme(theme) {
-        const root = document.documentElement;
-
-        if (theme === 'light') {
-            root.classList.add('light-theme');
-            this.themeIcon.textContent = '☀️';
-            this.themeToggleButton.title = 'Switch to Night Mode';
-        } else {
-            root.classList.remove('light-theme');
-            this.themeIcon.textContent = '🌙';
-            this.themeToggleButton.title = 'Switch to Day Mode';
-        }
+        document.documentElement.classList.toggle('light-theme', theme === 'light');
+        this.themeToggleButton.setAttribute('aria-checked', String(theme === 'dark'));
 
         // Update meta theme-color for mobile browsers
         this.updateMetaThemeColor(theme);

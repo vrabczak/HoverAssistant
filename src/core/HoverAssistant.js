@@ -1,10 +1,11 @@
 import { MotionEstimator } from './MotionEstimator.js';
 import { MotionSensorManager } from './MotionSensorManager.js';
+import { gpsVelocity, HorizontalVelocity } from './HorizontalVelocity.js';
 import { VerticalTrend } from './VerticalTrend.js';
 import { gpsFixAtCG, LocalPosition } from './LocalPosition.js';
-import { magneticBearing, magneticToTrue, normalizeHeading } from './MagneticHeading.js';
+import { magneticBearing, magneticToTrue, normalizeHeading, signedAngle } from './MagneticHeading.js';
 
-const WALK_SPEED_SCALE = 2;
+const INS_SPEED_SCALE = 2;
 
 function rotateHorizontal({ east, north }, degrees) {
     const angle = degrees * Math.PI / 180;
@@ -32,14 +33,23 @@ export class HoverAssistant {
         this.cgPosition = null;
         this.cgAlignment = null;
         this.alignments = [];
-        this.horizontal = new MotionEstimator();
-        this.vertical = new VerticalTrend(globalThis, time => this.motion.forwardAt(time));
+        this.mode = 'gps';
+        this.velocity = new HorizontalVelocity();
+        this.horizontal = new MotionEstimator({ onAccelerationBlock: block => {
+            const alignment = this.alignments.at(-1);
+            if (!this.hasGeographicHeading() || !Number.isFinite(alignment?.offset) ||
+                block.timestamp - block.ms < alignment.time) return;
+            this.velocity.addAcceleration({ ...block, ...rotateHorizontal(block, alignment.offset) });
+        } });
+        this.vertical = new VerticalTrend(globalThis, time => this.motion.forwardAt(time), this.mode);
         this.motion = new MotionSensorManager({
-            onHeading: (heading, reset, time) => this.onSensorHeading(heading, reset, time),
+            onHeading: (heading, reset, time, origin) => this.onSensorHeading(heading, reset, time, origin),
             onSample: sample => this.onMotionSample(sample),
             onUnavailable: () => this.onMotionUnavailable()
         });
         this.measuredHeading = null;
+        this.compassOrigin = null; // Magnetic bearing of zero in this sensor session.
+        this.manualOffset = 0; // Pilot correction, independent of the sensor session.
         this.headingOffset = null; // From the local sensor frame to magnetic north.
         this.pendingHeading = null;
         this.motionRun = 0;
@@ -47,7 +57,6 @@ export class HoverAssistant {
         this.motionAuthorized = false;
         this.resumeMotion = false;
         this.inFlight = false;
-        this.walkTest = false;
         this.motionUnavailable = false;
 
         this.eventListeners = new Map();
@@ -69,6 +78,8 @@ export class HoverAssistant {
 
             // Initialize managers
             this.settingsManager = new SettingsManager();
+            const offset = this.settingsManager.getSetting('ui', 'headingOffset');
+            this.manualOffset = Number.isFinite(offset) ? signedAngle(offset) : 0;
             this.themeManager = new ThemeManager();
             this.gpsManager = new GPSManager(this.settingsManager.getGPSSettings());
             this.displayManager = new DisplayManager();
@@ -81,6 +92,9 @@ export class HoverAssistant {
             // Initialize UI and Display
             await this.uiManager.init();
             await this.displayManager.init();
+            this.uiManager.updateMenu(this.mode, this.trackingRequested);
+            this.updateHeadingDisplay();
+            this.uiManager.showMenu();
             this.refreshTimer = setInterval(() => this.refresh(), 100);
 
             console.log('HoverAssistant initialized successfully');
@@ -115,25 +129,13 @@ export class HoverAssistant {
         this.uiManager.addEventListener('ui:mark', () => {
             this.onMarkPosition();
         });
-        this.uiManager.addEventListener('ui:motion-setup', () => {
-            this.uiManager.showMotionSetup(this.indicatedHeading() ?? this.displayManager.getSelectedHeading(),
-                this.motionLive);
-        });
+        this.uiManager.addEventListener('ui:mode', event => this.setMode(event.detail.mode));
+        this.uiManager.addEventListener('ui:start', () => this.startSession());
         this.uiManager.addEventListener('ui:align-heading', event => {
             this.setAircraftHeading(event.detail.heading);
         });
-        this.uiManager.addEventListener('ui:calibrate', event => this.startMotion(event.detail.heading));
-        this.uiManager.addEventListener('ui:motion-flight', () => this.startMotion());
-        this.uiManager.addEventListener('ui:walk-test', () => this.startMotion(null, true));
-        this.uiManager.addEventListener('ui:motion-off', () => this.stopMotion('Motion sensors off'));
-
-        this.uiManager.addEventListener('ui:permission-granted', () => {
-            this.onPermissionGranted();
-        });
-
-        this.uiManager.addEventListener('ui:permission-denied', () => {
-            this.onPermissionDenied();
-        });
+        this.uiManager.addEventListener('ui:reset-heading', () => this.resetHeadingOffset());
+        this.uiManager.addEventListener('ui:calibrate', () => this.calibrate());
 
         // Settings Manager events
         this.settingsManager.addEventListener('settings:changed', (event) => {
@@ -175,6 +177,7 @@ export class HoverAssistant {
      * Start GPS tracking
      */
     async startTracking() {
+        if (this.ins) return;
         try {
             if (!this.gpsManager) {
                 throw new Error('GPS Manager not initialized');
@@ -183,7 +186,19 @@ export class HoverAssistant {
             await this.gpsManager.start();
             this.isTracking = this.gpsManager.isActive();
         } catch (error) {
+            if (this.ins) return;
+            // A failed location request does not invalidate cabin pressure.
+            if (!document.hidden && this.vertical.startPressure()) {
+                this.vertical.resetGPS();
+                this.uiManager.updateGPSStatus('error');
+                this.uiManager.disableMarkButton();
+                return;
+            }
             this.trackingRequested = false;
+            this.uiManager.updateMenu(this.mode, false);
+            const enteredHeading = this.pendingHeading;
+            this.stopMotion('GPS unavailable');
+            if (enteredHeading !== null) this.setAircraftHeading(enteredHeading);
             this.uiManager.updateGPSStatus('error');
             console.error('Failed to start GPS tracking:', error);
             this.handleError('Failed to start GPS tracking', error);
@@ -209,6 +224,7 @@ export class HoverAssistant {
      * Handle GPS connection
      */
     onGPSConnected(data) {
+        if (this.ins) return;
         console.log('GPS connected:', data);
         this.uiManager.updateGPSStatus('connected', data.accuracy);
     }
@@ -218,7 +234,9 @@ export class HoverAssistant {
      */
     onGPSDisconnected() {
         console.log('GPS disconnected');
-        this.uiManager.updateGPSStatus('disconnected');
+        this.velocity.reset();
+        this.vertical.resetGPS();
+        this.uiManager.updateGPSStatus(this.ins ? 'paused' : 'disconnected');
         this.needsFix = false;
         this.uiManager.updateButtonText('markButton', 'Mark Position');
         this.uiManager.disableMarkButton();
@@ -228,32 +246,45 @@ export class HoverAssistant {
      * Handle position updates
      */
     onPositionUpdate(position) {
+        if (this.ins) return;
         const age = Date.now() - position.timestamp;
         if (age < -1000 || age > 10000) return;
         if (!this.position.correct(position, false)) return;
         const time = position.timestamp - performance.timeOrigin;
+        const armUp = Number.isFinite(position.verticalSpeed) ? this.motion.rotationalVelocityAt(time)?.up : null;
+        this.vertical.updateGPS(position, time, armUp);
         const alignment = this.alignments?.findLast(entry => entry.time <= time);
         const forward = Number.isFinite(alignment?.offset) ? this.motion.forwardAt(time) : null;
         if (forward) {
-            const calibrated = this.motionLive && !this.motionUnavailable && alignment === this.alignments.at(-1) &&
-                this.horizontal.getState().calibration === 'calibrated';
             if (alignment !== this.cgAlignment || !this.cgPosition) this.cgPosition = new LocalPosition();
             this.cgAlignment = alignment;
             const geographic = { ...rotateHorizontal(forward, alignment.offset), up: forward.up };
-            const measured = this.cgPosition.correct(gpsFixAtCG(position, geographic), calibrated);
-            if (calibrated && measured) {
-                this.horizontal.updatePosition({ ...rotateHorizontal(measured, -alignment.offset),
-                    accuracy: position.accuracy, timestamp: time });
-            }
+            this.cgPosition.correct(gpsFixAtCG(position, geographic), Boolean(this.velocity.getState(time)?.active));
         } else if (this.cgPosition) {
             this.cgPosition = null;
             this.cgAlignment = null;
-            this.horizontal.updatePosition({});
         }
+        this.correctVelocity(position, time, alignment);
         if (this.needsFix) this.uiManager.updateButtonText('markButton', 'Mark Position');
         this.needsFix = false;
         this.drawPosition(true);
         this.uiManager.enableMarkButton();
+    }
+
+    correctVelocity(position, time, alignment) {
+        if (!this.hybrid) return;
+        const gps = gpsVelocity(position);
+        const aligned = this.hasGeographicHeading() && Number.isFinite(alignment?.offset) &&
+            alignment === this.alignments.at(-1);
+        const arm = aligned && !this.motionUnavailable ? this.motion.rotationalVelocityAt(time) : null;
+        if (!Number.isFinite(gps?.east) || !arm || this.horizontal.getState().quality !== 'good') {
+            this.velocity.reset();
+            return;
+        }
+        // The GPS antenna moves with the tablet. The IMU already reports
+        // acceleration at the CG, so remove the matching rotational velocity.
+        const rotation = rotateHorizontal(arm, alignment.offset);
+        this.velocity.correct(time, gps.east - rotation.east, gps.north - rotation.north);
     }
 
     currentCG() {
@@ -281,20 +312,74 @@ export class HoverAssistant {
             this.calculateBearing(this.currentPosition, this.markedPosition));
     }
 
-    async startMotion(heading = null, walkTest = false) {
-        const initialHeading = walkTest ? null : heading ?? this.indicatedHeading();
+    get ins() {
+        return this.mode === 'ins';
+    }
+
+    get hybrid() {
+        return this.mode === 'hybrid';
+    }
+
+    async startSession() {
+        if (this.trackingRequested) return;
+        this.trackingRequested = true;
+        this.uiManager.updateMenu(this.mode, true);
+        if (this.ins) this.stopTracking();
+        // Request access during the Start gesture, without asking for location in INS.
+        await Promise.all([this.startMotion(), this.ins ? null : this.startTracking()]);
+    }
+
+    async setMode(mode) {
+        if (!['ins', 'hybrid', 'gps'].includes(mode) || mode === this.mode) return;
+        const wasINS = this.ins;
+        this.mode = mode;
+        this.vertical.setMode(mode);
+        this.uiManager.updateMenu(mode, this.trackingRequested);
+        if (!this.trackingRequested) return;
+
+        this.velocity.reset();
+        this.recordAlignment(performance.now());
+        if (this.ins) this.stopTracking();
+        if (wasINS) this.uiManager.updateGPSStatus('disconnected');
+
+        // Switching the velocity source never changes the pilot's HDG.
+        let motion;
+        if (!this.motionLive || (!this.motion.motionGranted && mode !== 'gps')) {
+            motion = this.startMotion();
+        } else if (wasINS || this.ins ||
+            (mode === 'gps' && this.horizontal.getState().calibration === 'collecting')) {
+            this.configureMotion(this.ins);
+        }
+        this.refresh();
+        await Promise.all([motion, wasINS ? this.startTracking() : null]);
+    }
+
+    calibrate() {
+        if (!this.trackingRequested || this.mode === 'gps') return;
+        if (!this.motionLive || !this.motion.motionGranted) return this.startMotion({ calibrate: true });
+        this.configureMotion(true);
+        this.refresh();
+    }
+
+    async startMotion({ calibrate = false } = {}) {
+        // Only carry an absolute entry when the compass has not supplied north yet.
+        const initialHeading = this.compassOrigin === null ? this.indicatedHeading() : null;
         this.stopMotion('Requesting motion sensors…');
-        this.walkTest = walkTest;
         this.pendingHeading = initialHeading;
         this.pendingHeadingTime = performance.now();
         this.updateHeadingDisplay();
         const run = this.motionRun;
-        // Call before the first await so iOS receives the original user gesture.
-        const allowed = this.motionAuthorized || await this.motion.requestPermission();
+        const authorized = this.motionAuthorized && this.motion.motionGranted;
+        const allowed = authorized || await this.motion.requestPermission();
         if (run !== this.motionRun) return;
-        if (!allowed) {
+        if (!allowed || (this.ins && !this.motion.motionGranted)) {
             const enteredHeading = this.pendingHeading;
-            this.stopMotion('Motion access unavailable · check browser permissions or HTTPS');
+            this.stopMotion(this.ins ? 'INS · motion access unavailable · check permissions or HTTPS'
+                : 'Motion access unavailable · check browser permissions or HTTPS');
+            if (!document.hidden) {
+                this.vertical.startInFlight();
+                this.vertical.startPressure();
+            }
             if (enteredHeading !== null) this.setAircraftHeading(enteredHeading);
             return;
         }
@@ -304,50 +389,58 @@ export class HoverAssistant {
             return;
         }
         this.motionLive = true;
-        this.motionUnavailable = false;
-        this.inFlight = heading === null && !walkTest;
-        this.groundCalibrationFailed = false;
-        const now = performance.now();
-        if (this.inFlight) {
-            this.biasApplied = false;
-            this.horizontal.startInFlight(now);
-            this.vertical.startInFlight(now);
-            this.motion.startInFlight();
-        } else {
-            this.startMotionCalibration(now);
-            // Keep the estimators in one fixed frame when the pilot adjusts HDG.
-            if (walkTest) this.motion.startWalkTest();
-            else this.motion.start();
-        }
-        if (!walkTest) this.vertical.startPressure();
+        this.configureMotion(this.ins || (calibrate && this.hybrid));
         this.refresh();
     }
 
-    startMotionCalibration(now) {
-        const options = { walkTest: this.walkTest };
-        this.horizontal.startCalibration(now, options);
-        this.vertical.startCalibration(now, options);
+    configureMotion(calibrate) {
+        this.inFlight = !calibrate;
+        this.groundCalibrationFailed = false;
         this.biasApplied = false;
+        this.velocity.reset();
+        const now = performance.now();
+        if (this.inFlight) {
+            this.horizontal.startInFlight(now);
+            this.vertical.startInFlight(now);
+        } else {
+            this.startMotionCalibration(now);
+        }
+        if (this.motion.active) this.motion.setMotionProfile(this.inFlight, this.ins);
+        else if (this.ins) this.motion.startINS();
+        else if (this.inFlight) this.motion.startInFlight();
+        else this.motion.start();
+        this.vertical.startPressure();
+    }
+
+    startMotionCalibration(now) {
+        const options = { ins: this.ins };
+        this.motion.setCalibrationBias(null);
+        this.biasApplied = false;
+        return [this.horizontal.startCalibration(now, options), this.vertical.startCalibration(now, options)];
     }
 
     stopMotion(message) {
         this.motionRun++;
         this.motionLive = false;
+        this.velocity.reset();
         this.resumeMotion = false;
-        this.headingOffset = this.measuredHeading = this.pendingHeading = null;
+        this.compassOrigin = this.headingOffset = this.measuredHeading = this.pendingHeading = null;
         this.recordAlignment(performance.now());
         if (this.cgPosition) this.drawPosition();
         this.motion.stop();
         this.vertical.stopPressure();
         this.horizontal.reset();
-        this.vertical.reset();
+        this.vertical.resetMotion();
         if (this.cgPosition) this.cgPosition.motionTime = null;
         this.motionUnavailable = false;
         this.rateStart = null;
         this.sampleRate = null;
         this.displayManager?.setInFlightFrame(false);
         this.displayManager?.setMotionTrend(null);
-        if (this.uiManager?.isInitialized) this.uiManager.showTrends(null, null, message);
+        if (this.uiManager?.isInitialized) {
+            this.uiManager.updateHeading(null, this.manualOffset, false);
+            this.uiManager.showTrends(null, null, message, false, this.ins);
+        }
     }
 
     onMotionSample(sample) {
@@ -372,87 +465,143 @@ export class HoverAssistant {
             this.motion.setCalibrationBias({ east, north, up: this.vertical.inertial.profile.east });
             this.biasApplied = true;
         }
-        if (trend.calibration === 'calibrated' && this.cgPosition && this.hasGeographicHeading() &&
-            this.cgAlignment === this.alignments.at(-1)) {
-            this.cgPosition.predict({ ...trend, ...rotateHorizontal(trend, this.cgAlignment.offset) }, sample.timestamp);
+        if (this.hybrid && trend.quality !== 'good') this.velocity.reset();
+        if (this.cgPosition && this.hasGeographicHeading() && this.cgAlignment === this.alignments.at(-1)) {
+            const velocity = this.velocity.getState(sample.timestamp);
+            if (velocity) this.cgPosition.predict(velocity, sample.timestamp);
+            else this.cgPosition.motionTime = null;
         }
     }
 
     onMotionUnavailable() {
         if (!this.motionLive) return;
         this.motionUnavailable = true;
+        this.velocity.reset();
         if (this.cgPosition) this.cgPosition.motionTime = null;
         this.rateStart = this.sampleRate = null;
-        if (this.walkTest && this.biasApplied) {
-            this.motion.setCalibrationBias(null);
+        if (this.ins) {
             this.startMotionCalibration(performance.now());
+        } else {
+            // Let the ground calibration timeout handle incomplete data on startup.
+            if (this.inFlight || this.horizontal.getState().calibration === 'calibrated') this.horizontal.reset();
+            if (this.inFlight || this.vertical.getState().calibration === 'calibrated') this.vertical.resetMotion();
         }
-        // Let the calibration timeout handle incomplete data on startup.
-        if (this.inFlight || this.horizontal.getState().calibration === 'calibrated') this.horizontal.reset();
-        if (this.inFlight || this.vertical.getState().calibration === 'calibrated') this.vertical.reset();
         this.refresh();
+    }
+
+    showAircraftTrends(horizontal, vertical, status) {
+        const fix = !this.needsFix && this.gpsManager.isActive() ? this.position.fix : null;
+        const gps = gpsVelocity(fix);
+        const filtered = gps && this.hybrid && this.hasGeographicHeading() && horizontal
+            ? this.velocity.getState(performance.now()) : null;
+        const acceleration = Number.isFinite(this.measuredHeading) ? horizontal?.acceleration : null;
+        // The circle is always in the local sensor frame. The arrow and the
+        // number always share one GPS-backed source, even during calibration.
+        const trend = { quality: 'good', geographic: true, ...(filtered ?? gps), acceleration };
+        let source = filtered ? 'Hybrid' : 'GPS';
+        if (!gps) source += ' · speed unavailable';
+        else if (this.hybrid && this.velocity.outlier) {
+            trend.active = false;
+            trend.observed = false;
+            source += ' · checking velocity';
+        } else if (trend.speed > 0 && !trend.active) {
+            source += ' · track uncertain';
+        }
+        if (this.indicatedHeading() === null) source += ' · Set HDG';
+        if (vertical?.source === 'conflict') source += ' · VS uncertain';
+        else if (vertical?.observed && !vertical.relative) source += ' · VS ' + vertical.source;
+        this.displayManager.setMotionTrend(trend);
+        this.uiManager.showTrends(trend, vertical, status ? source + ' · ' + status : source,
+            this.motionLive && this.inFlight);
     }
 
     refresh() {
         if (document.hidden) return;
-        if (this.gpsManager.isActive() && this.position.fix && !this.needsFix &&
+        if (!this.ins && this.gpsManager.isActive() && this.position.fix && !this.needsFix &&
             Date.now() - this.position.fix.timestamp > 10000) this.showStaleFix();
-        if (!this.motionLive) return;
+        if (!this.motionLive) {
+            if (!this.ins && this.trackingRequested) {
+                this.showAircraftTrends(null, this.vertical.getState(), 'Motion sensors unavailable');
+            } else if (this.ins && this.trackingRequested) {
+                const vertical = this.vertical.getState();
+                const status = vertical.observed ? 'INS · motion unavailable · baro' : 'INS · motion access unavailable';
+                this.uiManager.showTrends(null, vertical, status, false, true);
+            }
+            return;
+        }
         this.updateHeadingDisplay();
         const now = performance.now();
         let h = this.horizontal.getState(now), v = this.vertical.getState(now);
         if (h.calibration === 'failed' || v.calibration === 'failed') {
-            if (this.walkTest) {
-                this.stopMotion('Walk test needs steady motion sensors · restart and hold still');
-                return;
+            if (this.ins) {
+                // Both bias estimates must come from the same stationary interval.
+                [h, v] = this.startMotionCalibration(now);
+            } else {
+                // Heading only needs attitude. Keep tracking turns if vibration
+                // or missing accelerometer data prevents calibration from rest.
+                this.groundCalibrationFailed = true;
+                this.inFlight = true;
+                this.motion.setMotionProfile(true, false);
+                h = this.horizontal.startInFlight(now);
+                v = this.vertical.startInFlight(now);
+                this.updateHeadingDisplay();
             }
-            // Heading only needs attitude. Keep tracking turns if vibration
-            // or missing accelerometer data prevents calibration from rest.
-            this.groundCalibrationFailed = true;
-            this.inFlight = true;
-            h = this.horizontal.startInFlight(now);
-            v = this.vertical.startInFlight(now);
-            this.updateHeadingDisplay();
         }
         if (!this.inFlight && (h.calibration !== 'calibrated' || v.calibration !== 'calibrated')) {
             const percent = Math.floor(100 * Math.min(h.calibrationProgress, v.calibrationProgress) / 10) * 10;
-            const label = this.walkTest ? 'Walk test · calibrating' : 'Calibrating';
-            this.uiManager.showTrends(null, null, `${label} · keep still · ${percent}%`, false, this.walkTest);
-            this.displayManager.setMotionTrend(null);
+            const label = this.ins ? 'INS · calibrating' : 'Calibrating';
+            const status = this.ins && this.motionUnavailable
+                ? 'INS · waiting for sensors' : `${label} · keep still · ${percent}%`;
+            if (this.ins) {
+                const pressure = v.source !== 'IMU' && v.observed;
+                this.uiManager.showTrends(null, pressure ? v : null, pressure ? status + ' · baro' : status, false, true);
+                this.displayManager.setMotionTrend(null);
+            } else {
+                this.showAircraftTrends(null, v.source === 'IMU' ? null : v, status);
+            }
             return;
         }
         const available = !this.motionUnavailable;
         const horizontal = available && h.quality === 'good' ? h : null;
-        const vertical = available && v.quality === 'good' ? v : null;
-        this.displayManager.setMotionTrend(Number.isFinite(this.measuredHeading) ? horizontal : null,
-            this.walkTest ? WALK_SPEED_SCALE : undefined);
-        const readyLabel = this.walkTest ? 'Walk test ready' : this.inFlight ? 'In flight' : 'Motion ready';
-        let status = `${readyLabel} · ${v.source}`;
-        if (!available || h.quality === 'stale' || (!this.walkTest && v.quality === 'stale')) {
-            status = 'Motion data interrupted · waiting for sensors';
+        const vertical = v.quality === 'good' || v.source === 'conflict' ? v : null;
+        const readyLabel = this.ins ? 'INS ready' : this.inFlight ? 'In flight' : 'Motion ready';
+        let status = this.ins ? `${readyLabel} · ${v.source}` : readyLabel;
+        if (!available || h.quality === 'stale' || (!this.ins && v.quality === 'stale')) {
+            status = this.ins ? 'INS · waiting for sensors' : 'Motion data interrupted · waiting for sensors';
         } else if (this.inFlight && h.quality === 'waiting') {
             status = 'In flight · waiting for sensors';
-        } else if (!horizontal || (!this.walkTest && !vertical)) {
-            status = 'Trend uncertain · checking sensor data';
+        } else if (!horizontal || (!this.ins && v.quality === 'uncertain')) {
+            status = this.ins ? 'INS · checking sensor data' : 'Trend uncertain · checking sensor data';
         }
-        if (!this.walkTest && Number.isFinite(this.measuredHeading) && this.headingOffset === null) status += ' · Set HDG';
         if (this.groundCalibrationFailed) status = 'Ground calibration failed · ' + status;
         if (this.sampleRate !== null) status += ` · ${this.sampleRate} Hz`;
-        this.uiManager.showTrends(horizontal, vertical, status, this.inFlight, this.walkTest);
-        this.drawPosition();
+        if (this.ins) {
+            this.displayManager.setMotionTrend(Number.isFinite(this.measuredHeading) ? horizontal : null,
+                INS_SPEED_SCALE);
+            this.uiManager.showTrends(horizontal, vertical, status, false, true);
+        } else {
+            this.showAircraftTrends(horizontal, vertical, status);
+            this.drawPosition();
+        }
     }
 
     pause() {
+        if (!this.trackingRequested) return;
         if (this.motionLive) {
             this.stopMotion('Motion paused');
             this.resumeMotion = true;
+        } else {
+            this.vertical.stopPressure();
+            this.displayManager.setMotionTrend(null);
+            this.uiManager.showTrends(null, null, this.ins ? 'INS paused' : 'GPS paused', false, this.ins);
         }
         this.stopTracking();
     }
 
     resume() {
-        if (this.resumeMotion) this.startMotion(null, this.walkTest);
-        if (this.trackingRequested) this.startTracking();
+        if (this.resumeMotion) this.startMotion();
+        else if (this.trackingRequested) this.vertical.startPressure();
+        if (this.trackingRequested && !this.ins) this.startTracking();
     }
 
     setAircraftHeading(heading) {
@@ -460,25 +609,41 @@ export class HoverAssistant {
         const selected = normalizeHeading(heading);
         this.headingOffset = Number.isFinite(this.measuredHeading) ? selected - this.measuredHeading : null;
         this.pendingHeading = this.headingOffset === null ? selected : null;
+        if (this.headingOffset !== null && Number.isFinite(this.compassOrigin)) {
+            this.saveHeadingOffset(this.headingOffset - this.compassOrigin);
+        }
         this.pendingHeadingTime = performance.now();
         this.recordAlignment(this.pendingHeadingTime);
         this.updateHeadingDisplay();
         if (this.position.fix) this.drawPosition();
     }
 
-    onSensorHeading(heading, reset = false, time = performance.now()) {
+    saveHeadingOffset(offset) {
+        this.manualOffset = signedAngle(offset);
+        this.settingsManager.updateSetting('ui', 'headingOffset', this.manualOffset);
+    }
+
+    resetHeadingOffset() {
+        this.saveHeadingOffset(0);
+        this.pendingHeading = null;
+        this.headingOffset = this.compassOrigin;
+        this.recordAlignment(performance.now());
+        this.updateHeadingDisplay();
+        if (this.position.fix) this.drawPosition();
+    }
+
+    onSensorHeading(heading, reset = false, time = performance.now(), origin = null) {
         if (!this.motionLive) return;
         if (reset) {
-            this.headingOffset = null;
-            this.pendingHeading = null;
+            this.compassOrigin = this.headingOffset = this.pendingHeading = null;
             if (this.cgPosition) this.cgPosition.motionTime = null;
             // A new sensor reference also invalidates velocity in the former axes.
-            if (this.walkTest) {
+            if (this.ins) {
                 this.startMotionCalibration(time);
             } else {
                 this.inFlight = true;
-                this.horizontal.startInFlight();
-                this.vertical.startInFlight();
+                this.horizontal.startInFlight(time);
+                this.vertical.startInFlight(time);
             }
         }
         this.measuredHeading = heading;
@@ -486,6 +651,16 @@ export class HoverAssistant {
             this.headingOffset = this.pendingHeading - heading;
             this.pendingHeading = null;
             time = Math.max(time, this.pendingHeadingTime ?? time);
+            if (Number.isFinite(this.compassOrigin)) this.saveHeadingOffset(this.headingOffset - this.compassOrigin);
+        }
+        if (Number.isFinite(origin) && !Number.isFinite(this.compassOrigin)) {
+            this.compassOrigin = origin;
+            if (Number.isFinite(this.headingOffset)) {
+                // A manual entry made before the first compass sample wins.
+                this.saveHeadingOffset(this.headingOffset - origin);
+            } else {
+                this.headingOffset = origin + this.manualOffset;
+            }
         }
         if (this.recordAlignment(time) && this.cgPosition) this.drawPosition();
     }
@@ -496,13 +671,10 @@ export class HoverAssistant {
         const last = history.at(-1);
         if ((last?.offset ?? null) === offset || (last && time < last.time)) return false;
         history.push({ time, offset });
+        this.velocity.reset();
         // Keep the entry covering the oldest fix accepted by onPositionUpdate.
         while (history.length > 1 && history[1].time < time - 11000) history.shift();
-        if (this.cgPosition) {
-            this.cgPosition.motionTime = null;
-            // A GPS displacement spanning two pilot alignments has no single offset.
-            this.horizontal.updatePosition({});
-        }
+        if (this.cgPosition) this.cgPosition.motionTime = null;
         return true;
     }
 
@@ -513,24 +685,32 @@ export class HoverAssistant {
     }
 
     hasGeographicHeading() {
-        return !this.walkTest && Number.isFinite(this.headingOffset) && Number.isFinite(this.measuredHeading);
+        return this.hybrid &&
+            Number.isFinite(this.headingOffset) && Number.isFinite(this.measuredHeading);
     }
 
     updateHeadingDisplay() {
-        this.displayManager.setInFlightFrame(this.motionLive && this.inFlight, this.measuredHeading,
-            this.indicatedHeading(), this.motionLive);
+        const heading = this.indicatedHeading();
+        this.displayManager.setInFlightFrame(false, this.measuredHeading, heading,
+            this.motionLive && (this.mode !== 'gps' || Number.isFinite(this.headingOffset)));
+        if (this.uiManager?.isInitialized) {
+            this.uiManager.updateHeading(heading, this.manualOffset, Number.isFinite(this.compassOrigin));
+        }
     }
 
     /**
      * Handle GPS errors
      */
     onGPSError(error) {
+        if (this.ins) return;
         console.error('GPS error:', error);
         this.showStaleFix('error');
     }
 
     showStaleFix(status = 'stale') {
         this.needsFix = true;
+        this.velocity.reset();
+        this.vertical.resetGPS(true);
         this.uiManager.updateGPSStatus(status);
         this.uiManager.updateButtonText('markButton', 'Refresh GPS');
         this.uiManager.enableMarkButton();
@@ -540,6 +720,7 @@ export class HoverAssistant {
      * Handle mark position
      */
     async onMarkPosition() {
+        if (this.ins) return;
         const cg = this.currentCG();
         this.currentPosition = cg ?? this.position.getPosition();
         if (!this.needsFix && this.currentPosition && Date.now() - this.currentPosition.timestamp <= 10000) {
@@ -561,22 +742,6 @@ export class HoverAssistant {
             }
             if (tracker === this.position && this.needsFix) this.showStaleFix();
         }
-    }
-
-    /**
-     * Handle permission granted
-     */
-    async onPermissionGranted() {
-        this.trackingRequested = true;
-        await Promise.all([this.startMotion(), this.startTracking()]);
-    }
-
-    /**
-     * Handle permission denied
-     */
-    onPermissionDenied() {
-        console.log('Location permission denied');
-        this.handleError('Permission Denied', 'Location access is required for hover assistance');
     }
 
     /**

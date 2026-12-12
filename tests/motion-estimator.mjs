@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { MotionEstimator } from '../src/core/MotionEstimator.js';
 
-function simulation(step = 20) {
-    const filter = new MotionEstimator();
+function simulation(step = 20, options) {
+    const filter = new MotionEstimator(options);
     let time = 0;
     return {
         filter,
@@ -42,11 +42,11 @@ test('horizontal acceleration starts the trend, steady travel coasts, opposing a
     }
 });
 
-test('walking calibration and detection of a gentle start each take under one second', () => {
+test('INS calibration and detection of a gentle start each take under one second', () => {
     for (const step of [10, 20, 40, 60, 100]) {
         for (const offset of [0, 60, 100, 120, 180]) {
             const sim = simulation(step);
-            sim.filter.startCalibration(sim.time, { walkTest: true });
+            sim.filter.startCalibration(sim.time, { ins: true });
             const idle = t => 0.02 + 0.012 * Math.sin(2 * Math.PI * 4.5 * t);
             const stationary = sim.run(900, t => [idle(t), 0.01]);
             assert.equal(sim.state.calibration, 'calibrated', `${step} ms sensor interval`);
@@ -62,10 +62,10 @@ test('walking calibration and detection of a gentle start each take under one se
     }
 });
 
-test('walk test detects a slow five-metre walk from rest without a GPS fix', () => {
+test('INS mode detects a slow five-metre walk from rest without a GPS fix', () => {
     for (const step of [10, 20, 40, 60]) {
         const sim = simulation(step);
-        sim.filter.startCalibration(sim.time, { walkTest: true });
+        sim.filter.startCalibration(sim.time, { ins: true });
         const atRest = () => [0.02, 0.01];
         assert.ok(sim.run(4200, atRest).every(s => !s.active));
         assert.equal(sim.state.calibration, 'calibrated');
@@ -91,6 +91,58 @@ test('walk test detects a slow five-metre walk from rest without a GPS fix', () 
         assert.ok(sim.state.speed < 0.22, `${step} ms samples left ${sim.state.speed} m/s after stopping`);
         assert.deepEqual(sim.state.acceleration, { east: 0, north: 0 });
     }
+});
+
+test('INS estimates ignore position fixes, including their timestamps, throughout the session', () => {
+    const sim = simulation();
+    sim.filter.startCalibration(sim.time, { ins: true });
+    const unrelatedFix = { timestamp: 1700000000000, east: -200, north: 0, accuracy: 0.1 };
+    sim.run(400);
+    assert.deepEqual(sim.filter.updatePosition(unrelatedFix), sim.state);
+    assert.equal(sim.state.calibration, 'collecting');
+    sim.run(600);
+    assert.equal(sim.state.calibration, 'calibrated');
+    sim.run(1000, () => [0.6, 0]);
+    assert.ok(sim.state.active);
+    const before = sim.state;
+    assert.deepEqual(sim.filter.updatePosition(unrelatedFix), before);
+    sim.fix(0, 0, 0.1);
+    sim.run(3000);
+    const coasting = sim.state;
+    assert.deepEqual(sim.fix(-10, 0, 0.1), coasting);
+    assert.equal(sim.filter.positionAnchor, null);
+
+    // Let an unobserved speed fade, then start moving again in the same session.
+    sim.run(60000);
+    assert.equal(sim.state.active, false);
+    assert.equal(sim.state.calibration, 'calibrated');
+    sim.run(900, () => [0, -0.15]);
+    assert.ok(sim.state.north < -0.1);
+});
+
+test('INS and aircraft ground calibration profiles stay separate', () => {
+    const sim = simulation();
+    for (const ins of [false, true, false]) {
+        sim.filter.startCalibration(sim.time, { ins });
+        assert.equal(sim.filter.profile, null);
+        sim.run(4000);
+        assert.equal(sim.state.calibration, 'calibrated');
+    }
+});
+
+test('INS integrates locally and resumes forwarding acceleration only after returning to flight', () => {
+    const blocks = [];
+    const sim = simulation(20, { onAccelerationBlock: block => blocks.push(block) });
+    sim.filter.startCalibration(sim.time, { ins: true });
+    sim.run(1000);
+    sim.run(1000, () => [0.2, 0]);
+    assert.ok(sim.state.east > 0.15);
+    assert.equal(blocks.length, 0);
+    sim.filter.startInFlight(sim.time);
+    assert.equal(sim.state.active, false);
+    sim.run(1000, () => [0.2, 0]);
+    assert.ok(blocks.length > 0);
+    assert.ok(blocks.every(block => Math.abs(block.east - 0.2) < 1e-8));
 });
 
 test('position noise and a sustained course with quiet IMU cannot start a vector', () => {

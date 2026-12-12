@@ -47,7 +47,6 @@ class App {
      */
     checkBrowserSupport() {
         const requiredFeatures = [
-            { name: 'Geolocation', check: () => 'geolocation' in navigator },
             { name: 'Canvas', check: () => !!document.createElement('canvas').getContext },
             { name: 'Local Storage', check: () => typeof Storage !== 'undefined' },
             { name: 'ES6 Modules', check: () => typeof Symbol !== 'undefined' }
@@ -179,7 +178,7 @@ class App {
                 <h1 style="color: #f44336; margin-bottom: 20px;">${title}</h1>
                 <p style="margin-bottom: 20px; line-height: 1.5;">${message}</p>
                 <p style="color: #ccc; font-size: 14px;">
-                    Please try refreshing the page or use a modern browser with GPS support.
+                    Please try refreshing the page or use a modern browser.
                 </p>
                 <button onclick="location.reload()" style="
                     margin-top: 20px;

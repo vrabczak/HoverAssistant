@@ -4,8 +4,11 @@ A single-page web application that shows a helicopter’s estimated position rel
 
 ## Features
 
-- **GPS positioning** with optional motion-sensor updates between fixes
-- **Magnetic heading** entered from the helicopter’s heading indicator or set by dragging the compass. Motion sensors track subsequent turns.
+- **GPS** for position and velocity from the browser
+- **INS** for short-term motion estimates with location tracking paused
+- **Hybrid** for GPS velocity combined with inertial measurements
+- **Vertical speed** in ft/min with pressure input in every mode when the host exposes the barometer
+- **Magnetic heading** from the device compass and gyroscope, with a manual offset shared by all three modes
 - **Day/Night theme system** with automatic detection and manual toggle
 - **Visual grid display** (1-meter scale, 5-meter range)
 - **Concentric circles** at radii of 1, 2, 3 and 4 meters inside the 5-meter compass ring
@@ -18,9 +21,8 @@ A single-page web application that shows a helicopter’s estimated position rel
 
 ## Requirements
 
-- Modern web browser with GPS/geolocation support
-- Mobile device with GPS capability
-- Location permission granted to the application
+- Open the app over HTTPS. GPS and Hybrid require browser geolocation and location access.
+- Allow motion and orientation access for INS, Hybrid, automatic heading, acceleration and pitch compensation. GPS and pressure can still supply vertical speed without motion access.
 
 ## Installation & Build
 
@@ -37,18 +39,49 @@ A single-page web application that shows a helicopter’s estimated position rel
 
 ## Usage
 
-1. Place the tablet on your thigh, screen up and rear camera facing the floor. Point the top edge roughly towards the nose and keep it steady relative to the cockpit. Turning your leg or the tablet also changes the measured heading.
-2. Open the app over HTTPS and allow location and motion access. Tracking starts immediately, including in flight.
-3. On the ground or in flight, open **Set up motion**, enter the magnetic heading exactly as shown on the helicopter’s heading indicator and choose **Set heading**. You can enter it before the first motion sample or drag the compass until HDG matches the instrument. The display follows subsequent turns.
-4. To mark the center of gravity (CG), set the magnetic heading, wait for a fresh GPS fix with valid tablet orientation and press **Mark Position**. The GPS status shows **CG** for a compensated mark. If the heading or orientation is unavailable at the time of the fix, you can mark the **tablet** position. An existing tablet mark keeps that reference until you mark again. **CG unavailable** means the app is waiting for a fix with valid orientation before comparing it to the saved CG.
-5. If stationary on the ground, you can obtain a velocity estimate from a known rest point. Under normal vibration, open **Set up motion**, enter the current magnetic heading, choose **Calibrate on ground** and keep the tablet still for four seconds.
-6. Hiding the app pauses the sensors. Returning resumes aircraft motion in flight mode with a fresh motion reference. **Set up motion** also lets you restart without calibration or turn the sensors off.
+1. Place the tablet on your thigh, screen up and rear camera facing the floor. Point the top edge roughly towards the nose and keep it steady relative to the cockpit.
+2. The **Menu** dialog opens at startup with **GPS** selected by default. Choose a mode, tap **Start tracking** and allow the requested browser permissions.
+3. Check HDG against the helicopter’s heading indicator. Drag the compass to match it, or open **☰ Menu** and enter the magnetic heading. The **−1°** and **+1°** controls adjust it in one-degree steps. Changes apply immediately.
+4. Open **☰ Menu** to switch modes or change the day/night theme. During tracking, selecting a mode switches to it immediately.
+5. In GPS or Hybrid, wait for a fresh location fix and press **Mark Position** to save a reference. Hiding the app pauses tracking. On return, check HDG against the aircraft instrument.
 
-For an indoor check, choose **Set up motion → Test walking**. Stand still and hold the device steady for about one second, until **Walk test ready** appears. Then walk while keeping the device steady. The test shows the device’s horizontal acceleration and a short-term estimate of speed from rest. The walking-speed arrow reaches the rim at 2 m/s. The test works without a GPS fix or a magnetic heading. Returning to the walk test after hiding the app starts a new calibration.
+### Tracking modes
+
+| Mode | Horizontal velocity | Vertical speed | Position reference |
+|---|---|---|---|
+| **GPS** | Speed and track reported by the browser | GPS and optional barometer | Tablet |
+| **INS** | Short-term speed estimate from rest using motion sensors | IMU and optional barometer | Location paused |
+| **Hybrid** | GPS velocity and inertial acceleration combined by a Kalman filter | GPS, IMU and optional barometer | Aircraft center of gravity (CG) when available, otherwise tablet |
+
+**INS** calibrates automatically on entry. Hold the device still for about one second, then move. The inertial estimate fades without new motion. Calibration retries if you move during setup or the sensor stream is interrupted. INS measures the tablet without aircraft corrections. It hides the saved mark, distance and bearing and disables **Mark Position**. Switching to GPS or Hybrid resumes location tracking.
+
+While tracking in **INS** or **Hybrid**, choose **Menu → Calibrate** to recalibrate without entering a heading. Keep the device stationary until calibration finishes. For Hybrid, calibrate on the ground under normal vibration for about four seconds.
+
+### Aircraft heading and position
+
+All three modes share the same heading estimate. A valid compass reading establishes magnetic north. The gyroscope tracks turns, and a complementary filter slowly corrects gyro drift using the compass while rejecting sudden magnetic spikes. GPS track never sets HDG.
+
+Adjusting HDG sets an offset from the unadjusted magnetic estimate. For example, entering 090° when the estimate is 083° adds 7° to subsequent headings. This offset applies across all modes. With local storage available, the app reapplies it after a reload once the compass is available. Choose **Menu → Reset offset** to remove the correction.
+
+Without a valid compass, you can set HDG manually. This temporary alignment lasts until the sensor reference resets. In GPS, the display defaults to magnetic north up when HDG is unknown.
+
+Local magnetic interference can introduce a sustained error that the filter cannot detect. Verify HDG against the helicopter’s heading indicator after moving the tablet or changing direction.
 
 The app uses a fixed magnetic declination of **5.5° east** at every location. If the helicopter indicates 090°M, enter 90. The compass shows 90° and the app uses 095.5° true for GPS calculations. It subtracts 5.5° from a true GPS bearing to display the magnetic bearing to the marked point.
 
 The app models the tablet and its GPS receiver **4.0 m ahead of the CG**, on the longitudinal axis. It uses the change in rotational velocity at the tablet to correct horizontal and vertical acceleration. It also accounts for the tablet's pitch-induced height change when using a barometer. These corrections work with local heading. To correct a GPS fix to the CG, the app uses the converted true heading and the tablet orientation at the time of the fix. The distance is fixed in [AircraftGeometry.js](src/core/AircraftGeometry.js).
+
+For a CG mark, choose **Hybrid**, verify HDG and wait for a fresh fix with valid tablet orientation before pressing **Mark Position**. Check for **CG** in the GPS status after marking. A tablet mark keeps that reference until you mark again. **CG unavailable** means the app cannot currently compare the aircraft’s CG to the saved CG mark.
+
+### GPS and Hybrid horizontal velocity
+
+**GPS** uses the browser’s `coords.speed` in m/s and `coords.heading` for the tablet’s track relative to true north. The app reads these directly, without estimating speed from successive positions. The helicopter can point in a different direction from its track.
+
+**Hybrid** uses a Kalman filter to combine GPS velocity with horizontal acceleration from the inertial measurement unit (IMU). The filter estimates velocity at the CG once HDG is aligned and the app can correct for the tablet’s motion during turns at the time of the GPS fix. Until then, the app shows the tablet’s GPS velocity when available.
+
+Both modes require fresh GPS velocity. A missing or invalid speed, a location error or a fix older than three seconds clears the speed and arrow. In GPS, a reported stop reads **0.0 m/s**. The arrow stays hidden at rest, when track is missing or when the filtered direction is uncertain.
+
+The browser chooses its location sources and provides no accuracy value for speed or track. The filter uses assumed noise levels and estimates acceleration bias on each horizontal axis. Its direction check cannot guarantee a particular accuracy. The three-second limit and filter parameters need validation on the intended device.
 
 ### Display Elements
 
@@ -57,47 +90,30 @@ The app models the tablet and its GPS receiver **4.0 m ahead of the CG**, on the
 - **Green circles:** Distance rings at 1m, 2m, 3m, and 4m radius
 - **Compass ring:** Outer 5m circle with interactive heading selection
 - **N/S/E/W labels** show magnetic cardinal directions and rotate with the selected heading.
-- **HDG (°M)** shows the indicated magnetic heading and follows turns detected by the tablet. If the tablet shifts on your thigh or HDG drifts, realign it with the helicopter’s heading indicator.
-- **Marked point** reaches the rim at 5 m and stays there along its bearing beyond that distance. The readouts below the compass show the distance and magnetic bearing to the mark. While tracking motion without an aligned heading, the app shows the house in a separate inset with magnetic north at the top.
+- **HDG (°M)** shows magnetic heading with the current offset applied.
+- **Marked point** reaches the rim at 5 m and stays there along its bearing beyond that distance. The readouts below the compass show the distance and magnetic bearing to the mark. In Hybrid without an aligned heading, the app shows the house in a separate inset with magnetic north at the top.
 - **Acceleration** is the hollow circle. Its direction gives the direction of horizontal acceleration. Its distance from center grows linearly up to 2 m/s². Above that value the circle stays at the rim and the number below continues beyond the scale.
-- **Velocity** is the arrow. Above 10 m/s its tip stays at the rim and the numeric estimate continues above 10 m/s. After ground calibration the blue arrow represents estimated velocity. When starting in flight the aircraft’s initial velocity is unknown. The amber arrow shows a measured change in velocity (Δv), with the nose at the top of the display. Speed and acceleration can point in opposite directions during braking.
-- **Vertical trend** uses the bar to the right of the compass with zero at the center and endpoints at ±5 m/s. The signed number below continues beyond the scale. In flight, **Vertical Δv** also indicates a change from the starting velocity. The marker disappears and the readout shows a dash when an estimate is unavailable.
+- **Velocity** is the horizontal movement arrow. Its tip reaches the rim at 10 m/s in GPS and Hybrid, or 2 m/s in INS. The numeric readout continues above the scale. Velocity and acceleration can point in opposite directions during braking.
+- **Vertical speed** uses the bar to the right of the compass. Each division is 100 ft/min. Bold ticks mark +200, 0, −500 and −1000 ft/min. The pointer stops at the scale limits and the signed number continues beyond them. A dash and hidden marker mean the rate is unknown.
 
-GPS fixes anchor the position. With ground calibration and an aligned magnetic heading, the app can also use the horizontal velocity estimate between fixes. After a loss of the sensor heading reference, set HDG from the aircraft instrument again. An IMU impulse is required to start the velocity arrow. When an airborne change in velocity no longer has recent inertial support, the arrow disappears. Standard Safari and Chrome use inertial sensors for the vertical estimate. A native host can supply barometer readings through `navigator.barometer.watchPressure` and `clearWatch`. A sustained pressure trend can establish a vertical speed even when starting during a steady climb or descent. The status shows **IMU + baro** when pressure contributes.
+### Vertical speed sources
 
-The app processes motion samples as the browser delivers them and uses each sample’s timestamp. The horizontal filter averages samples in blocks of about 140 ms (roughly seven block updates per second). A new velocity arrow requires a consistent acceleration across multiple blocks.
+The status shows which measurements contribute to vertical speed (VS). The app works internally in m/s, positive up. The display converts the estimate to whole ft/min. Display resolution does not indicate measurement accuracy.
 
-### Interactive Compass Controls
+- **baro** uses changes in pressure over about two seconds. Two consistent windows establish a rate, typically after four seconds at 5 Hz. Readings expire after 1.2 seconds. A native host can expose `navigator.barometer.watchPressure(success, error, { frequency: 200 })` and `clearWatch(id)`. Each reading supplies `val` in hPa or mbar and a millisecond `timestamp`. A phone with a pressure sensor still needs a compatible interface to make its data available to the page.
+- **GPS alt** estimates a slope from at least four altitude measurements spanning three to six seconds. It weights each by `coords.altitudeAccuracy` and checks for noise and jumps. Missing, nonpositive or worse than 10 m vertical accuracy clears the history. The accuracy badge at the top reports horizontal position accuracy, which is independent of this calculation.
+- **GNSS** indicates that a host supplied `coords.verticalSpeed` (positive up) and `coords.verticalSpeedAccuracy`, both in m/s, on the same fix. This optional extension takes priority over the slope when valid. Standard browser geolocation only provides horizontal `coords.speed`. Both vertical GPS sources expire after three seconds.
+- **IMU** uses validated acceleration intervals to account for motion within and after the height measurements in Hybrid and INS. A calibration from rest permits a short-term inertial estimate. An airborne start needs a pressure or GPS reference to distinguish steady descent from a hover.
 
-Drag anywhere on the compass until HDG matches the helicopter’s magnetic heading, then release. Subsequent turns update HDG from the new value. Open **Set up motion** to enter an exact number.
+In **Hybrid**, `VS IMU + GPS alt` means the app uses vertical acceleration to follow changes in speed between GPS fixes. Once the initial altitude trend is reliable, a Kalman filter uses each new GPS height and its reported vertical accuracy to correct the height, speed and accelerometer bias. Gentle acceleration can change the indication before the next fix arrives.
 
-### Theme System (Day/Night Mode)
+During a GPS interruption, `VS IMU prediction` can continue for up to five seconds from the last accepted height, including the normal three-second validity period. A gap in motion data or excessive uncertainty ends prediction sooner. With only a calibration from rest and no GPS or pressure reference, Hybrid stops displaying a nonzero inertial estimate after 12 seconds without further evidence of acceleration. A dash means that the current speed is unknown.
 
-The app features a comprehensive theme system optimized for different lighting conditions:
+In GPS and Hybrid, orientation allows pitch compensation at the sample time. Loss of GPS leaves a valid pressure estimate available. When two sources agree, the estimate gives more weight to the one with lower modeled uncertainty. Large disagreements without a clear winner suppress the indication. Pressure changes inside the cabin can still mimic motion. The filter thresholds require validation against an independent instrument on the intended device and aircraft.
 
-#### Theme Toggle
-- **Theme button**: Located in the control panel ( icon)
-- **One-click switching**: Toggle between day and night modes instantly
-- **Keyboard accessible**: Use Enter or Space key to toggle themes
-- **Persistent preference**: Theme choice is saved and restored on app restart
+### Day and night themes
 
-#### Automatic Detection
-- **System preference detection**: Automatically detects device's dark/light mode preference
-- **Smart defaults**: Defaults to night mode for helicopter operations
-- **Seamless integration**: Works with mobile browser theme-color meta tag
-
-#### Theme Characteristics
-- **Night Mode (Dark Theme)**:
-  - Dark gradient backgrounds for reduced eye strain
-  - High contrast green elements for visibility
-  - Optimized for low-light cockpit environments
-  - Default mode for helicopter operations
-
-- **Day Mode (Light Theme)**:
-  - Light backgrounds for bright daylight conditions
-  - Darker text and borders for better readability
-  - Maintains green accent colors for consistency
-  - Ideal for outdoor daytime operations
+Use the theme toggle in **☰ Menu** to switch between the light day theme and the dark night theme. The app saves your preference locally.
 
 ## Architecture
 
@@ -154,7 +170,6 @@ gpsManager.addEventListener('error', handleGPSError);
 
 // UI events
 uiManager.addEventListener('ui:mark', handleMarkPosition);
-uiManager.addEventListener('ui:motion-setup', handleMotionSetup);
 ```
 
 ### File Structure
@@ -198,7 +213,7 @@ The app includes comprehensive settings management for future extensibility:
 
 ## Browser Compatibility
 
-GPS positioning requires geolocation permission. Motion trends also require device orientation, gyroscope rates and linear acceleration in a secure context. GPS positioning remains available when motion access is unavailable or declined.
+GPS positioning requires geolocation permission. The browser determines whether speed and track are available. You can use GPS tracking even if you decline motion access.
 
 ## Security & Privacy
 
@@ -301,7 +316,7 @@ The application is deployed on GitHub Pages for easy access and testing.
 ### Mobile Installation
 
 1. Open the live demo link on your mobile device
-2. Grant location permissions when prompted
+2. Choose a mode and tap **Start tracking**
 3. Add to Home Screen for PWA experience:
    - Chrome: Menu (⋮) → "Add to Home screen"
    - Safari: Share button → "Add to Home Screen"

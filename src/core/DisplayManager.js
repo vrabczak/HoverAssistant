@@ -122,7 +122,7 @@ export class DisplayManager {
         this.pixelsPerMeter = 50; // Scale factor for display
 
         // Heading selection properties
-        this.selectedHeading = 0; // Map orientation in degrees magnetic when sensors are off.
+        this.selectedHeading = null;
         this.compassRadius = 0; // Will be calculated based on canvas size
         this.compassController = null; // Will be initialized after canvas setup
     }
@@ -280,11 +280,14 @@ export class DisplayManager {
 
         this.drawGrid(centerX, centerY);
         this.drawCircles(centerX, centerY);
-        if (this.motionTrend?.speed > 0) this.drawMotionTrend(centerX, centerY);
+        if (this.motionTrend?.speed > 0 && (!this.motionTrend.geographic || this.mapHeading !== null)) {
+            this.drawMotionTrend(centerX, centerY);
+        }
         drawHome(this.ctx, centerX, centerY, this.compassRadius, this.currentPosition, this.markedPosition,
             this.mapHeading, this.light);
         if (this.motionTrend?.acceleration) this.drawAcceleration(centerX, centerY);
-        drawAircraft(this.ctx, centerX, centerY, this.compassRadius, this.light, !this.tracksNose);
+        drawAircraft(this.ctx, centerX, centerY, this.compassRadius, this.light,
+            !this.tracksNose && this.indicatedHeading === null);
         this.drawInset();
     }
 
@@ -370,26 +373,31 @@ export class DisplayManager {
         this.drawCompassRing(centerX, centerY);
     }
 
-    toScreenVector(east, north, headingDegrees = this.selectedHeading) {
+    toScreenVector(east, north, headingDegrees = this.selectedHeading ?? 0) {
         return screenVector(east, north, headingDegrees);
     }
 
     setMotionTrend(state, speedScale = 10) {
         this.motionTrend = null;
         if (state?.quality !== 'good' || Boolean(state.relative) !== this.inFlightFrame ||
-            (this.tracksNose && this.motionHeading === null)) return;
+            (!state.geographic && this.tracksNose && this.motionHeading === null)) return;
         const { east, north, speed, acceleration } = state;
         const showArrow = state.active && state.observed !== false && Number.isFinite(speed) && speed > 0 &&
             Number.isFinite(east) && Number.isFinite(north) && (east !== 0 || north !== 0);
         const showRing = Number.isFinite(acceleration?.east) && Number.isFinite(acceleration?.north);
         if (showArrow || showRing) {
-            this.motionTrend = { east, north, speed: showArrow ? speed : 0, speedScale,
+            this.motionTrend = { east, north, geographic: state.geographic, speed: showArrow ? speed : 0, speedScale,
                 acceleration: showRing ? acceleration : null };
         }
     }
 
-    get cardHeading() {
+    get headingReadout() {
         return this.dragHeading ?? this.indicatedHeading ?? (this.tracksNose ? null : this.selectedHeading);
+    }
+
+    get cardHeading() {
+        // A north-up map is still useful when we do not know the aircraft HDG.
+        return this.headingReadout ?? (this.tracksNose ? null : 0);
     }
 
     get mapHeading() {
@@ -400,7 +408,7 @@ export class DisplayManager {
     setInFlightFrame(enabled, heading = null, magneticHeading = null,
         tracking = enabled || Number.isFinite(heading)) {
         const changed = this.inFlightFrame !== enabled;
-        const previousHeading = this.cardHeading;
+        const previousHeading = this.headingReadout;
         this.inFlightFrame = enabled;
         this.tracksNose = tracking;
         this.motionHeading = Number.isFinite(heading) ? heading : null;
@@ -408,12 +416,14 @@ export class DisplayManager {
         if (changed || (this.tracksNose && this.motionHeading === null)) {
             this.motionTrend = null;
         }
-        if (previousHeading !== this.cardHeading) this.updateHeadingDisplay();
+        if (changed || previousHeading !== this.headingReadout) this.updateHeadingDisplay();
     }
 
     drawMotionTrend(centerX, centerY) {
-        const { east, north, speed, speedScale } = this.motionTrend;
-        const direction = this.toScreenVector(east, north, this.motionHeading ?? this.mapHeading);
+        const { east, north, speed, speedScale, geographic } = this.motionTrend;
+        // GPS track is true, while the independent acceleration circle and
+        // INS motion use the sensor frame regardless of the HDG setting.
+        const direction = this.toScreenVector(east, north, geographic ? this.mapHeading : this.motionHeading ?? this.mapHeading);
         const angle = Math.atan2(direction.y, direction.x);
         const intensity = Math.min(speed / speedScale, 1);
         // Keep the head readable even near zero speed.
@@ -519,7 +529,7 @@ export class DisplayManager {
     updateHeadingDisplay() {
         const headingElement = document.getElementById('heading-value');
         if (headingElement) {
-            const heading = this.cardHeading;
+            const heading = this.headingReadout;
             headingElement.textContent = Number.isFinite(heading) ? `${(Math.round(heading) % 360 + 360) % 360}°` : '—';
         }
     }
@@ -528,7 +538,7 @@ export class DisplayManager {
      * Get selected heading
      */
     getSelectedHeading() {
-        return this.cardHeading ?? this.selectedHeading;
+        return this.cardHeading ?? this.selectedHeading ?? 0;
     }
 
     /**

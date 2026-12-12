@@ -12,27 +12,31 @@ const FLIGHT_MIN_ACCELERATION = 0.28;
 const FLIGHT_MAX_NOISE = 0.9;
 const FLIGHT_CONFIRM_MS = 560;
 const ACCELERATION_BLOCKS = 3;
-const WALK_BLOCK_MS = 100;
-const WALK_CONFIRM_MS = 240;
-const WALK_CALIBRATION_MS = 750;
-const WALK_MIN_ACCELERATION = 0.07;
-const WALK_NOISE_LIMIT_FLOOR = 1.8;
-const WALK_MIN_SPEED = 0.055;
+const INS_BLOCK_MS = 100;
+const INS_CONFIRM_MS = 240;
+const INS_CALIBRATION_MS = 750;
+const INS_MIN_ACCELERATION = 0.07;
+const INS_NOISE_LIMIT_FLOOR = 1.8;
+const INS_MIN_SPEED = 0.055;
 
 function emptyBlock() {
     return { ms: 0, east: 0, north: 0, energy: 0, samples: 0 };
 }
 
 export class MotionEstimator {
-    constructor() {
+    constructor({ onAccelerationBlock = null, integrateTrend = !onAccelerationBlock, vertical = false } = {}) {
+        this.onAccelerationBlock = onAccelerationBlock;
+        this.integrateTrend = integrateTrend;
+        this.vertical = vertical;
         this.profile = null;
         this.inFlight = false;
-        this.walkTest = false;
+        this.ins = false;
         this.reset();
     }
 
     reset() {
         this.clearTrend();
+        this.referenceLost = this.vertical && !this.ins && !!this.profile;
         this.accelerationWindow = [];
         this.acceleration = null;
         this.block = emptyBlock();
@@ -52,9 +56,11 @@ export class MotionEstimator {
         this.positionAnchor = null;
     }
 
-    startCalibration(now = performance.now(), { walkTest = false } = {}) {
+    startCalibration(now = performance.now(), { ins = false } = {}) {
         this.inFlight = false;
-        this.walkTest = walkTest;
+        // INS and aircraft profiles use different calibration thresholds and reference points.
+        if (this.ins !== ins) this.profile = null;
+        this.ins = ins;
         this.reset();
         this.calibration = 'collecting';
         this.quality = 'calibrating';
@@ -64,7 +70,7 @@ export class MotionEstimator {
 
     startInFlight(now = performance.now()) {
         this.inFlight = true;
-        this.walkTest = false;
+        this.ins = false;
         this.profile = null;
         this.reset();
         return this.getState(now);
@@ -72,6 +78,7 @@ export class MotionEstimator {
 
     rejectMotion(time) {
         this.clearTrend();
+        if (this.vertical && !this.ins && this.profile) this.referenceLost = true;
         this.accelerationWindow = [];
         this.acceleration = null;
         this.block = emptyBlock();
@@ -104,8 +111,8 @@ export class MotionEstimator {
         block.north += north * dt;
         block.energy += (east * east + north * north) * dt;
         block.samples++;
-        const blockMs = this.walkTest ? WALK_BLOCK_MS : BLOCK_MS;
-        if (block.ms < blockMs || (this.walkTest && block.samples < 2)) return this.getState(timestamp);
+        const blockMs = this.ins ? INS_BLOCK_MS : BLOCK_MS;
+        if (block.ms < blockMs || (this.ins && block.samples < 2)) return this.getState(timestamp);
 
         // Compare mean acceleration with the varying part in the same time window.
         // Oscillations can carry considerable energy yet provide little net impulse.
@@ -124,8 +131,19 @@ export class MotionEstimator {
             const correctedEast = meanEast - (this.profile?.east ?? 0);
             const correctedNorth = meanNorth - (this.profile?.north ?? 0);
             const minimum = this.profile?.minAcceleration ?? (this.inFlight ? FLIGHT_MIN_ACCELERATION : 0.15);
-            this.filterAcceleration(correctedEast, correctedNorth, block.ms, Math.max(minimum, noise * 0.35));
-            this.integrate(timestamp, block.ms, correctedEast, correctedNorth, minimum);
+            const aircraft = this.onAccelerationBlock && !this.ins;
+            const ringThreshold = aircraft && this.inFlight ? 0.10 : minimum;
+            this.filterAcceleration(correctedEast, correctedNorth, block.ms, Math.max(ringThreshold, noise * 0.35));
+            if (this.onAccelerationBlock && (aircraft || this.integrateTrend)) {
+                // Feed the validated mean, including gentle sustained acceleration.
+                // The display deadband must not erase a gradual change of speed.
+                this.onAccelerationBlock({ timestamp, ms: block.ms, east: correctedEast, north: correctedNorth, noise });
+            }
+            // The vertical filter also needs the calibrated, stand-alone IMU
+            // estimate when its absolute references disappear.
+            if (!aircraft || this.integrateTrend) {
+                this.integrate(timestamp, block.ms, correctedEast, correctedNorth, minimum);
+            }
         }
         return this.getState(timestamp);
     }
@@ -149,14 +167,15 @@ export class MotionEstimator {
             this.rejectMotion(time);
             return;
         }
-        const noiseFloor = this.walkTest ? WALK_NOISE_LIMIT_FLOOR : 0.85;
-        const minimum = this.walkTest ? WALK_MIN_ACCELERATION : 0.10;
+        const noiseFloor = this.ins ? INS_NOISE_LIMIT_FLOOR : 0.85;
+        const minimum = this.ins ? INS_MIN_ACCELERATION : this.vertical ? 0.05 : 0.10;
         this.profile = {
             east: biasEast, north: biasNorth,
             minAcceleration: Math.max(minimum, 2.8 * variation),
             maxNoise: Math.min(2.4, Math.max(noiseFloor, 2.2 * average('noise') + 0.25))
         };
         this.calibrationRun = null;
+        this.referenceLost = false;
         this.calibration = 'calibrated';
         this.quality = 'good';
     }
@@ -164,7 +183,7 @@ export class MotionEstimator {
     filterAcceleration(east, north, ms, deadband) {
         const magnitude = Math.hypot(east, north);
         const history = this.accelerationWindow;
-        const requiredBlocks = this.walkTest ? 2 : ACCELERATION_BLOCKS;
+        const requiredBlocks = this.ins ? 2 : ACCELERATION_BLOCKS;
         if (magnitude <= deadband) {
             history.length = 0;
             this.acceleration = { east: 0, north: 0 };
@@ -193,10 +212,10 @@ export class MotionEstimator {
         // A brief jolt cannot start a trend. Accumulate impulse only after several
         // consecutive windows agree on the acceleration direction, including braking.
         const acceleration = Math.hypot(east, north);
-        const confirmMs = this.walkTest ? WALK_CONFIRM_MS : this.inFlight ? FLIGHT_CONFIRM_MS : CONFIRM_MS;
-        // After a confirmed walking start, keep both halves of each step's impulse.
+        const confirmMs = this.ins ? INS_CONFIRM_MS : this.inFlight ? FLIGHT_CONFIRM_MS : CONFIRM_MS;
+        // After INS detects movement, keep both acceleration and braking impulses.
         // Reconfirming every direction change can count the push and drop the braking.
-        const walking = this.walkTest && this.lastEvidence !== null;
+        const insMoving = this.ins && this.lastEvidence !== null;
         if (acceleration >= minimum) {
             const last = this.candidate;
             if (!last || (last.unitEast * east + last.unitNorth * north) < 0.7 * acceleration) {
@@ -208,7 +227,7 @@ export class MotionEstimator {
             candidate.east += east * ms / 1000;
             candidate.north += north * ms / 1000;
             candidate.ms += ms;
-            if (walking || candidate.confirmed || candidate.ms >= confirmMs) {
+            if (insMoving || candidate.confirmed || candidate.ms >= confirmMs) {
                 this.east += candidate.east;
                 this.north += candidate.north;
                 candidate.confirmed = true;
@@ -223,9 +242,13 @@ export class MotionEstimator {
         // Preserve the accumulated change but show it only near an observed impulse.
         if (this.inFlight || this.lastEvidence === null) return;
         if (time - this.lastEvidence > COAST_LIMIT_MS) {
+            if (this.vertical && !this.ins && Math.abs(this.east) >= this.minimumSpeed) this.referenceLost = true;
             this.clearTrend();
             return;
         }
+        // Decaying an unobserved descent towards zero would turn the later
+        // braking impulse into an apparent climb. Expire this estimate instead.
+        if (this.vertical && !this.ins) return;
         if (time - this.coastSince <= HOLD_MS) return;
         // Constant velocity has no acceleration signature. Keep a short coast, then
         // fade uncorroborated estimates; an undetected stop must not leave a fixed arrow.
@@ -238,11 +261,14 @@ export class MotionEstimator {
     }
 
     updatePosition({ timestamp, east, north, accuracy }) {
+        // Even a delayed fix with a different clock must not time out an INS
+        // calibration or make a fresh inertial estimate look stale.
+        if (this.ins) return this.getState(this.previousTime ?? this.calibrationRun?.start);
         const now = Number.isFinite(timestamp) ? Math.max(this.previousTime ?? timestamp, timestamp) :
             (this.previousTime ?? performance.now());
         const state = this.getState(now);
-        // GPS cannot constrain an unknown starting speed or an indoor device test.
-        if (this.inFlight || this.walkTest) return state;
+        // GPS cannot constrain an unknown starting speed.
+        if (this.inFlight) return state;
         if (!state.active || ![timestamp, east, north, accuracy].every(Number.isFinite) ||
             accuracy < 0 || accuracy > 10 || Math.abs(timestamp - this.previousTime) > 1500) {
             this.positionAnchor = null;
@@ -278,11 +304,12 @@ export class MotionEstimator {
     }
 
     get minimumSpeed() {
-        return this.walkTest ? WALK_MIN_SPEED : MIN_SPEED;
+        if (this.vertical && !this.ins && !this.inFlight) return 0.035;
+        return this.ins ? INS_MIN_SPEED : MIN_SPEED;
     }
 
     get calibrationDuration() {
-        return this.walkTest ? WALK_CALIBRATION_MS : CALIBRATION_MS;
+        return this.ins ? INS_CALIBRATION_MS : CALIBRATION_MS;
     }
 
     getState(now = performance.now()) {
@@ -293,7 +320,7 @@ export class MotionEstimator {
         if (this.previousTime !== null && now - this.previousTime > STALE_MS) quality = 'stale';
         const speed = Math.hypot(this.east, this.north);
         const recentImpulse = this.lastEvidence !== null && now - this.lastEvidence <= HOLD_MS;
-        const observed = quality === 'good' && (this.inFlight ? recentImpulse :
+        const observed = quality === 'good' && !this.referenceLost && (this.inFlight ? recentImpulse :
             this.calibration === 'calibrated' || this.lastEvidence !== null);
         const active = observed && speed >= this.minimumSpeed;
         return {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { MotionSensorManager } from '../src/core/MotionSensorManager.js';
+import { normalizeHeading, signedAngle } from '../src/core/MagneticHeading.js';
 
 function fixture() {
     let now = 0;
@@ -27,10 +28,13 @@ function fixture() {
     }
     return {
         target, manager, samples, headings, interruptions: () => interruptions,
-        attitude(time, alpha, beta, gamma, absolute = false) {
+        attitude(time, alpha, beta, gamma, absolute = false, compass = {}) {
             const b = beta * Math.PI / 180, g = gamma * Math.PI / 180;
             up = [-Math.cos(b) * Math.sin(g), Math.sin(b), Math.cos(b) * Math.cos(g)];
-            emit('deviceorientation', time, { alpha, beta, gamma, absolute });
+            emit('deviceorientation', time, { alpha, beta, gamma, absolute, ...compass });
+        },
+        absolute(time, alpha, beta = 0, gamma = 0) {
+            emit('deviceorientationabsolute', time, { alpha, beta, gamma, absolute: true });
         },
         move(time, x, y, z, rate = 0, polarity = 1) {
             const [alpha, beta, gamma] = Array.isArray(rate) ? rate : [rate, 0, 0];
@@ -46,6 +50,71 @@ function fixture() {
         tick(time) { now = time; watchdog?.(); }
     };
 }
+
+function magneticHeading(f) {
+    return normalizeHeading(f.manager.compass.origin + f.headings.at(-1).heading);
+}
+
+test('only a valid magnetic reference aligns relative attitude, including a landscape mount', () => {
+    const f = fixture();
+    f.target.screen = { orientation: { angle: 90 } };
+    f.manager.startInFlight();
+    f.attitude(0, 170, 0, 0);
+    f.attitude(10, 170, 0, 0, false, { webkitCompassHeading: 42, webkitCompassAccuracy: -1 });
+    f.attitude(20, 170, 0, 0, false, { webkitCompassHeading: -1 });
+    assert.equal(f.manager.compass.origin, null);
+    f.absolute(30, 60);
+    assert.ok(Math.abs(magneticHeading(f) - 30) < 1e-8);
+    f.attitude(40, 160, 0, 0);
+    f.absolute(50, 180); // Magnetic spike with no corresponding turn.
+    assert.ok(Math.abs(magneticHeading(f) - 40) < 1e-8);
+    assert.equal(f.headings.filter(h => h.reset).length, 0);
+    f.manager.startINS();
+    f.attitude(60, 160, 0, 0, false, { webkitCompassHeading: 340, webkitCompassAccuracy: 5 });
+    assert.ok(Math.abs(magneticHeading(f) - 70) < 1e-8);
+    f.manager.stop();
+    f.absolute(70, 5);
+    assert.equal(f.manager.axes, null);
+});
+
+test('a compass-first start transitions to relative attitude without changing the displayed direction', () => {
+    const f = fixture();
+    f.manager.startInFlight();
+    f.absolute(0, 1);
+    assert.equal(magneticHeading(f), 359);
+    f.attitude(10, 80, 0, 0);
+    assert.equal(magneticHeading(f), 359);
+    f.move(30, 0, 0, 0, [0, 0, -75]);
+    assert.ok(Math.abs(magneticHeading(f) - 0.5) < 1e-8, 'gyro crosses north between attitude events');
+    f.attitude(40, 78.5, 0, 0);
+    assert.ok(Math.abs(magneticHeading(f) - 0.5) < 1e-8, 'attitude cannot count the same interval again');
+});
+
+test('slow drift across magnetic north is corrected at different sample rates without moving the magnetic origin', () => {
+    for (const interval of [20, 100, 200]) {
+        const f = fixture();
+        f.manager.startInFlight();
+        const compass = { webkitCompassHeading: 359, webkitCompassAccuracy: 4 };
+        for (let t = 0; t <= 60000; t += interval) {
+            // A relative yaw error of 0.1 degree per second for 30 s, then steady.
+            f.attitude(t, 100 - Math.min(t, 30000) / 10000, 0, 0, false, compass);
+            assert.equal(f.manager.compass.origin, 359);
+            if (t === 30000) assert.ok(Math.abs(signedAngle(magneticHeading(f) - 359)) < 0.65);
+        }
+        assert.ok(Math.abs(signedAngle(magneticHeading(f) - 359)) < 0.01);
+    }
+});
+
+test('absolute-only devices track a gyro turn through a magnetic spike', () => {
+    const f = fixture();
+    f.manager.startINS();
+    for (let t = 0; t <= 1040; t += 20) {
+        const angle = Math.max(0, t - 40) * 0.02;
+        f.attitude(t, t === 500 ? 170 : 350 - angle, 0, 0, true);
+        f.move(t, 0, 0, 0, [0, 0, t <= 40 ? 0 : -20]);
+        assert.ok(Math.abs(magneticHeading(f) - 10 - angle) < 0.1, 'turn at ' + t);
+    }
+});
 
 function assertAxes(s, east, north, up) {
     for (const [actual, expected] of [[s.east, east], [s.north, north], [s.up, up]]) {
@@ -84,9 +153,9 @@ test('flat: selected heading calibrates yaw; subsequent yaw rotates horizontal a
     assert.equal(f.samples.at(-1).rotationRate, 0);
 });
 
-test('walking mode tracks the handset without inventing motion during a wrist turn', () => {
+test('INS mode tracks the handset without inventing motion during a wrist turn', () => {
     const f = fixture();
-    f.manager.startWalkTest();
+    f.manager.startINS();
     for (let time = 0; time <= 1000; time += 20) {
         const angle = 20 * (time / 1000) ** 2;
         const angularRate = 40 * time / 1000;
@@ -95,9 +164,63 @@ test('walking mode tracks the handset without inventing motion during a wrist tu
         assertAxes(f.samples.at(-1), 0, 0, 0);
     }
     assert.equal(f.samples.length, 51);
+    assert.equal(f.manager.rotationalVelocityAt(1000), null);
     f.attitude(1020, 30, 0, 0);
     f.move(1020, 0, 0.3, 0);
     assertAxes(f.samples.at(-1), -0.15, 0.3 * Math.cos(Math.PI / 6), 0);
+});
+
+test('switching INS on and off clears aircraft history while retaining compass and gyro alignment', () => {
+    const f = fixture();
+    f.manager.startInFlight();
+    f.attitude(0, 130, 0, 0, false, { webkitCompassHeading: 320 });
+    f.move(20, 0, 0, 0);
+    assert.ok(f.manager.rotationalVelocityAt(20));
+    assert.ok(f.manager.forwardAt(20));
+    f.manager.setMotionProfile(false, true);
+    assert.equal(f.manager.forwardAt(20), null);
+    assert.equal(f.manager.rotationalVelocityAt(20), null);
+    f.attitude(40, 100, 0, 0);
+    f.move(60, 0, 0, 0);
+    assert.ok(Math.abs(magneticHeading(f) - 350) < 1e-8);
+    assert.equal(f.manager.forwardAt(60), null);
+    assert.equal(f.manager.rotationalVelocityAt(60), null);
+    f.manager.setMotionProfile(true, false);
+    f.attitude(80, 80, 0, 0);
+    f.move(100, 0, 0, 0);
+    assert.ok(Math.abs(magneticHeading(f) - 10) < 1e-8);
+    assert.ok(f.manager.forwardAt(100));
+    assert.ok(f.manager.rotationalVelocityAt(100));
+    assert.equal(f.headings.filter(h => h.reset).length, 0);
+});
+
+test('INS mode recovers a local frame after a long interruption and a provider change', () => {
+    const f = fixture();
+    f.manager.startINS();
+    f.attitude(0, 40, 0, 0);
+    f.move(20, 0.1, 0, 0);
+    f.manager.setCalibrationBias(f.samples.at(-1));
+    f.tick(30000);
+    assert.equal(f.manager.active, true);
+    assert.equal(f.interruptions(), 1);
+    f.attitude(30010, 170, 0, 0, true);
+    f.move(30020, 0, -0.5, 0, [0, 0, 10], -1);
+    const sample = f.samples.at(-1);
+    assert.equal(sample.timestamp, 30020);
+    assert.equal(sample.reference, 'local');
+    assert.equal(f.manager.inFlight, false);
+    assert.equal(f.manager.ins, true);
+    assert.equal(f.manager.forwardAt(30020), null);
+    assert.equal(f.headings.filter(h => h.reset).length, 1);
+    // The gyro advances the orientation 0.1° since the last attitude event.
+    const angle = 0.1 * Math.PI / 180;
+    assertAxes(sample, -0.5 * Math.sin(angle), 0.5 * Math.cos(angle), 0);
+
+    f.manager.stop();
+    f.attitude(30030, 200, 0, 0);
+    f.move(30040, 1, 0, 0);
+    assert.equal(f.samples.length, 2);
+    assert.equal(f.manager.ins, false);
 });
 
 test('upright camera mount, roll and pitch, with signed acceleration in all three axes', () => {
@@ -345,6 +468,8 @@ test('four-metre pilot arm removes yaw and pitch accelerations while preserving 
                 }
                 const sample = f.samples.at(-1);
                 assert.equal(sample?.timestamp, ms);
+                const armUp = f.manager.rotationalVelocityAt(ms).up;
+                assert.ok(Math.abs(armUp - (axis === 'pitch' ? 4 * omega * c : 0)) < 1e-6);
                 const error = Math.hypot(sample.east - east, sample.north - north, sample.up - up);
                 assert.ok(error < 0.003, `${axis} acceleration error of ${error} at ${ms} ms`);
             }
@@ -381,6 +506,40 @@ test('steady yaw in a banked landscape mount removes radial acceleration and res
     assert.equal(f.samples.at(-1).timestamp, 1120);
     turn(1600);
     assert.equal(f.samples.at(-1).timestamp, 1120);
+});
+
+test('GPS fixes use signed arm velocity at measurement time, including between gyro samples', () => {
+    const f = fixture();
+    f.manager.startInFlight();
+    const omega = 0.5, rate = omega * 180 / Math.PI;
+    for (let ms = 0; ms <= 4500; ms += 20) {
+        f.attitude(ms, 53 + rate * ms / 1000, 0, 0);
+        f.move(ms, 0, -4 * omega ** 2, 0, [0, 0, rate]);
+    }
+    // The local forward unit vector is (-sin(yaw), cos(yaw)).
+    for (const ms of [1500, 1510, 4500]) {
+        const { east, north } = f.manager.rotationalVelocityAt(ms);
+        const yaw = omega * ms / 1000;
+        assert.ok(Math.abs(east + 4 * omega * Math.cos(yaw)) < 0.0001);
+        assert.ok(Math.abs(north + 4 * omega * Math.sin(yaw)) < 0.0001);
+    }
+    assert.equal(f.manager.rotationalVelocityAt(300), null);
+    assert.equal(f.manager.rotationalVelocityAt(NaN), null);
+    assert.deepEqual(f.manager.rotationalVelocityAt(4520), f.manager.rotationalVelocityAt(4500));
+    assert.equal(f.manager.rotationalVelocityAt(4600), null);
+    f.move(4520, 0, 0, 0, null);
+    assert.equal(f.manager.rotationalVelocityAt(4500), null);
+    f.attitude(4540, 90, 0, 0);
+    f.move(4540, 0, 0, 0);
+    assert.equal(f.manager.rotationalVelocityAt(4520), null);
+    const stopped = f.manager.rotationalVelocityAt(4540);
+    assert.equal(Math.hypot(stopped.east, stopped.north), 0);
+    f.attitude(4560, 90, 0, 0, true);
+    assert.equal(f.manager.rotationalVelocityAt(4540), null);
+    f.move(4560, 0, 0, 0);
+    assert.ok(f.manager.rotationalVelocityAt(4560));
+    f.manager.stop();
+    assert.equal(f.manager.rotationalVelocityAt(4560), null);
 });
 
 test('forward history follows pitch, retains dated observations and rejects a lost frame', () => {

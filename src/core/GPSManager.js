@@ -163,6 +163,10 @@ export class GPSManager {
             accuracy: position.coords.accuracy,
             altitude: position.coords.altitude,
             altitudeAccuracy: position.coords.altitudeAccuracy,
+            // Optional host extension, signed up in m/s. Standard browser
+            // geolocation exposes only horizontal speed.
+            verticalSpeed: position.coords.verticalSpeed,
+            verticalSpeedAccuracy: position.coords.verticalSpeedAccuracy,
             heading: position.coords.heading,
             speed: position.coords.speed,
             timestamp: position.timestamp

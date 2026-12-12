@@ -5,6 +5,37 @@ export function normalizeHeading(degrees) {
     return ((degrees % 360) + 360) % 360;
 }
 
+export function signedAngle(degrees) {
+    return normalizeHeading(degrees + 180) - 180;
+}
+
+// Keep magnetic north in the sensor's local frame. Only the estimated drift
+// is fed back to the attitude. The pilot's offset is applied separately.
+export class CompassReference {
+    constructor() {
+        this.origin = null;
+        this.time = null;
+    }
+
+    observe(magnetic, local, time) {
+        if (![magnetic, local, time].every(Number.isFinite) ||
+            (this.time !== null && time <= this.time)) return 0;
+        if (this.origin === null) {
+            this.origin = normalizeHeading(magnetic - local);
+            this.time = time;
+            return 0;
+        }
+        // A 6 s complementary filter, independent of the sensor sample rate.
+        // Reject abrupt discrepancies and limit the effect of a delayed fix.
+        const error = signedAngle(magnetic - this.origin - local);
+        const dt = Math.min(1, (time - this.time) / 1000);
+        this.time = time;
+        if (Math.abs(error) > 30) return 0;
+        const correction = error * (1 - Math.exp(-dt / 6));
+        return Math.max(-dt, Math.min(dt, correction));
+    }
+}
+
 export function magneticToTrue(degrees) {
     return Number.isFinite(degrees) ? normalizeHeading(degrees + DECLINATION_EAST_DEG) : null;
 }

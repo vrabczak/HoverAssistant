@@ -32,9 +32,11 @@
                         <span class="button-icon">📍</span>
                         <span class="button-text">Mark Position</span>
                     </button>
-                    <button id="motion-setup" class="secondary-button" type="button">Set up motion</button>
-                    <button id="theme-toggle" class="theme-toggle" title="Toggle Day/Night Mode">
-                        <span class="theme-icon">🌙</span>
+                    <button id="menu-button" type="button" aria-label="Menu" aria-haspopup="dialog" aria-controls="menu">
+                        <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+                            <path d="M3 5h18M3 12h18M3 19h18"/>
+                        </svg>
+                        <span id="mode-label">GPS</span>
                     </button>
                 </div>
 
@@ -48,9 +50,13 @@
                                     <div id="vertical-marker"></div>
                                 </div>
                                 <div class="vertical-ticks">
-                                    <span>+5</span><span>+4</span><span>+3</span><span>+2</span><span>+1</span>
+                                    <span>+200</span>
+                                    <span></span>
                                     <span id="vertical-zero">0</span>
-                                    <span>−1</span><span>−2</span><span>−3</span><span>−4</span><span>−5</span>
+                                    <span></span><span></span><span></span><span></span>
+                                    <span>−500</span>
+                                    <span></span><span></span><span></span><span></span>
+                                    <span>−1000</span>
                                 </div>
                             </div>
                         </aside>
@@ -58,9 +64,9 @@
                     <div id="motion-readout" class="motion-readout" aria-label="Sensor trends">
                         <div title="The hollow circle reaches the rim at 2 m/s²"><span class="coord-label acceleration-label">Acceleration</span><strong id="acceleration-value">—</strong></div>
                         <div><span class="coord-label" id="horizontal-label">Horizontal speed</span><strong id="trend-value">—</strong></div>
-                        <div><span class="coord-label" id="vertical-label">Vertical trend</span><strong id="vertical-value">—</strong></div>
+                        <div><span class="coord-label" id="vertical-label">Vertical speed</span><strong id="vertical-value">—</strong></div>
                     </div>
-                    <div id="motion-status" class="motion-status" role="status">Motion sensors off</div>
+                    <div id="motion-status" class="motion-status" role="status">Choose a mode in Menu to start</div>
                     <div class="coordinates-display">
                         <div class="home-inset" id="home-inset" hidden>
                             <span class="coord-label">Home · Mag N ↑</span>
@@ -82,37 +88,55 @@
                 </div>
             </main>
 
-            <div id="motion-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="motion-title">
-                <form id="motion-form" class="modal-content">
-                    <h2 id="motion-title">Motion setup</h2>
-                    <p>Keep the tablet steady on your thigh, screen up, rear camera facing the floor and the top edge pointing towards the nose.</p>
-                    <button id="motion-flight" class="primary-button" type="button">Start without calibration</button>
-                    <p>Enter the magnetic heading shown on the helicopter’s heading indicator, or drag the compass to match it. The app uses a fixed declination of 5.5° east for GPS calculations.</p>
-                    <label class="heading-input">Magnetic heading (°M)
-                        <input id="calibration-heading" type="number" inputmode="decimal" min="0" max="360" step="any" required>
-                    </label>
-                    <p class="ground-instructions">To mark the center of gravity (CG), set heading, wait for a fresh GPS fix with valid tablet orientation, then press Mark Position. For ground calibration, remain stationary for four seconds under normal vibration.</p>
-                    <div class="modal-buttons">
-                        <button id="motion-align" class="secondary-button" type="button">Set heading</button>
-                        <button class="primary-button" type="submit">Calibrate on ground</button>
-                        <button id="motion-cancel" class="secondary-button" type="button">Cancel</button>
-                        <button id="motion-off" class="secondary-button" type="button" hidden>Turn sensors off</button>
+            <dialog id="menu" aria-labelledby="menu-title">
+                <div class="menu-body">
+                    <div class="menu-header">
+                        <h2 id="menu-title">Menu</h2>
+                        <button id="menu-close" type="button" aria-label="Close menu" autofocus>
+                            <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+                                <path d="m5 5 14 14M19 5 5 19"/>
+                            </svg>
+                        </button>
                     </div>
-                    <p class="ground-instructions">For an indoor check, stand still until the walk test is ready, then walk while holding the device steady.</p>
-                    <button id="walk-test" class="secondary-button" type="button">Test walking</button>
-                </form>
-            </div>
-
-            <div id="permission-modal" class="modal hidden">
-                <div class="modal-content">
-                    <h2>Enable hover tracking</h2>
-                    <p>Allow location and motion access to start tracking. Place the tablet on your thigh, screen up, rear camera facing the floor and the top edge pointing towards the nose.</p>
-                    <div class="modal-buttons">
-                        <button id="grant-permission" class="primary-button">Grant Permission</button>
-                        <button id="deny-permission" class="secondary-button">Cancel</button>
+                    <div class="mode-section">
+                        <h3 id="mode-title">Tracking mode</h3>
+                        <div class="mode-selector" role="group" aria-labelledby="mode-title" aria-describedby="mode-description">
+                            <button id="mode-ins" type="button" data-mode="ins" aria-pressed="false">INS</button>
+                            <button id="mode-hybrid" type="button" data-mode="hybrid" aria-pressed="false">Hybrid</button>
+                            <button id="mode-gps" type="button" data-mode="gps" aria-pressed="true">GPS</button>
+                        </div>
+                        <p id="mode-description"></p>
+                        <button id="motion-calibrate" type="button" hidden>Calibrate</button>
+                    </div>
+                    <div class="heading-section">
+                        <label for="calibration-heading">Magnetic heading</label>
+                        <div class="heading-stepper">
+                            <button id="heading-down" type="button" aria-label="Decrease heading by one degree">−</button>
+                            <div class="heading-field">
+                                <input id="calibration-heading" type="number" inputmode="decimal" min="0" max="360"
+                                    step="any" placeholder="—" aria-describedby="heading-hint">
+                                <span>°M</span>
+                            </div>
+                            <button id="heading-up" type="button" aria-label="Increase heading by one degree">+</button>
+                        </div>
+                        <div class="offset-row">
+                            <span id="heading-offset"></span>
+                            <button id="heading-reset" type="button">Reset offset</button>
+                        </div>
+                        <p id="heading-hint" aria-live="polite">Enter HDG here or drag the compass to adjust it.</p>
+                    </div>
+                    <div class="theme-row">
+                        <h3>Display</h3>
+                        <button id="theme-toggle" type="button" role="switch" aria-label="Night mode" aria-checked="true">
+                            <span>Day</span><span class="switch-track"></span><span>Night</span>
+                        </button>
+                    </div>
+                    <div id="menu-start">
+                        <p>Mount the device with the top edge toward the nose. Allow motion access for heading and acceleration.</p>
+                        <button id="start-tracking" class="primary-button" type="button">Start tracking</button>
                     </div>
                 </div>
-            </div>
+            </dialog>
 
             <div id="error-modal" class="modal hidden">
                 <div class="modal-content">

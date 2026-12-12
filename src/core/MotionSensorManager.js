@@ -1,4 +1,5 @@
 import { ForwardHistory, PILOT_FORWARD_OFFSET_M } from './AircraftGeometry.js';
+import { CompassReference, normalizeHeading, signedAngle } from './MagneticHeading.js';
 
 // The browser supplies attitude as intrinsic Z-X'-Y'' rotations and linear
 // acceleration in the phone's natural (unrotated screen) coordinate system.
@@ -9,12 +10,17 @@ const RECALIBRATION_GAP_MS = 2000;
 const ARM_WINDOW_MS = 80;
 const MIN_ARM_WINDOW_MS = 60;
 const MAX_GYRO_GAP_MS = 120;
+const VELOCITY_HISTORY_MS = 4000;
 
 function cross([ax, ay, az], [bx, by, bz]) {
     return [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx];
 }
 
 function dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+function azimuth(east, north) {
+    return Math.hypot(east, north) < 0.2 ? null : normalizeHeading(Math.atan2(east, north) / RAD);
+}
 
 // Advance a fresh attitude by the small signed gyro rotation since that event.
 // The existing 2° guard bounds the approximation for changing rotation axes.
@@ -46,23 +52,31 @@ export class MotionSensorManager {
         this.onUnavailable = onUnavailable;
         this.onHeading = onHeading;
         this.forwardHistory = new ForwardHistory();
+        this.armVelocities = [];
         this.handleMotion = this.handleMotion.bind(this);
         this.handleOrientation = this.handleOrientation.bind(this);
+        this.handleAbsolute = this.handleAbsolute.bind(this);
         this.active = false;
+        this.ins = false;
+        this.motionGranted = false;
     }
 
     async requestPermission() {
         const { DeviceMotionEvent, DeviceOrientationEvent, isSecureContext } = this.target;
         if (!isSecureContext || !DeviceOrientationEvent) return false;
         // Request both during the gesture. Orientation alone can supply HDG.
-        const [orientation] = await Promise.all([DeviceOrientationEvent, DeviceMotionEvent].map(async api => {
+        const [orientation, motion] = await Promise.all([DeviceOrientationEvent, DeviceMotionEvent].map(async api => {
             if (!api) return false;
             try {
-                return typeof api.requestPermission !== 'function' || await api.requestPermission() === 'granted';
+                if (typeof api.requestPermission !== 'function') return true;
+                const permission = api === DeviceOrientationEvent
+                    ? api.requestPermission(true) : api.requestPermission();
+                return await permission === 'granted';
             } catch {
                 return false;
             }
         }));
+        this.motionGranted = motion;
         return orientation;
     }
 
@@ -76,14 +90,23 @@ export class MotionSensorManager {
         this.startSession(null, true);
     }
 
-    startWalkTest() {
+    startINS() {
         this.startSession(null, false, true);
     }
 
-    startSession(headingDegrees, inFlight, walkTest = false) {
-        this.stop();
+    // Change the acceleration reference without disturbing gyro or compass alignment.
+    setMotionProfile(inFlight, ins) {
         this.inFlight = inFlight;
-        this.walkTest = walkTest;
+        this.ins = ins;
+        this.bias = null;
+        this.armSamples = [];
+        this.armVelocities.length = 0;
+        this.forwardHistory.clear();
+    }
+
+    startSession(headingDegrees, inFlight, ins = false) {
+        this.stop();
+        this.setMotionProfile(inFlight, ins);
         this.active = true;
         this.unavailable = false;
         this.lastMotion = null;
@@ -94,6 +117,7 @@ export class MotionSensorManager {
         this.lastDataAt = this.target.performance.now();
         this.calibrate(headingDegrees);
         this.target.addEventListener('deviceorientation', this.handleOrientation);
+        this.target.addEventListener('deviceorientationabsolute', this.handleAbsolute);
         this.target.addEventListener('devicemotion', this.handleMotion);
         this.watchdog = this.target.setInterval(() => {
             const gap = this.target.performance.now() - this.lastDataAt;
@@ -105,8 +129,13 @@ export class MotionSensorManager {
     // local zero. A supplied true heading aligns a ground session to north.
     calibrate(headingDegrees) {
         this.forwardHistory.clear();
+        this.armVelocities.length = 0;
         this.armSamples = [];
         this.forward = null;
+        this.compass = new CompassReference();
+        this.absoluteFallback = false;
+        this.gyroReady = false;
+        this.gyroThrough = null;
         this.geographicFrame = !this.inFlight && Number.isFinite(headingDegrees);
         this.pendingHeading = this.geographicFrame ? headingDegrees : 0;
         this.yaw = null;
@@ -142,24 +171,75 @@ export class MotionSensorManager {
 
     currentHeading() {
         if (!this.axes || !this.forward || !this.yaw) return null;
-        const { east, north } = this.axes;
-        const [fx, fy, fz] = this.forward;
-        const x = fx * east[0] + fy * east[1] + fz * east[2];
-        const y = fx * north[0] + fy * north[1] + fz * north[2];
-        if (Math.hypot(x, y) < 0.2) return null;
-        const heading = Math.atan2(this.yaw.cos * x + this.yaw.sin * y,
-            -this.yaw.sin * x + this.yaw.cos * y) / RAD;
-        return (heading + 360) % 360;
+        const [east, north] = this.toReference(this.forward);
+        return azimuth(east, north);
+    }
+
+    adjustYaw(degrees) {
+        if (!degrees) return;
+        const angle = Math.atan2(this.yaw.sin, this.yaw.cos) + degrees * RAD;
+        this.yaw = { cos: Math.cos(angle), sin: Math.sin(angle) };
+    }
+
+    observeCompass(event, time) {
+        if (this.geographicFrame || !this.forward || !this.yaw) return;
+        let magnetic;
+        if (Number.isFinite(event.webkitCompassHeading)) {
+            const accuracy = event.webkitCompassAccuracy;
+            if (event.webkitCompassHeading < 0 || event.webkitCompassHeading >= 360 ||
+                (accuracy != null && (!Number.isFinite(accuracy) || accuracy < 0 || accuracy > 30))) return;
+            const screenAngle = this.target.screen?.orientation?.angle ?? this.target.orientation ?? 0;
+            magnetic = normalizeHeading(event.webkitCompassHeading + screenAngle);
+        } else if (event.absolute === true && [event.alpha, event.beta, event.gamma].every(Number.isFinite)) {
+            const axes = referenceAxes(event.alpha, event.beta, event.gamma);
+            magnetic = azimuth(dot(axes.east, this.forward), dot(axes.north, this.forward));
+        } else return;
+        // Correct the entire local attitude so HDG, acceleration, gyro arm and
+        // GPS corrections agree. The geographic alignment stays constant.
+        this.adjustYaw(this.compass.observe(magnetic, this.currentHeading(), time));
+    }
+
+    handleAbsolute(event) {
+        const time = this.eventTime(event);
+        if (time === null || event.absolute !== true ||
+            ![event.alpha, event.beta, event.gamma].every(Number.isFinite)) return;
+        if (this.lastOrientation === null || this.absoluteFallback) {
+            this.handleOrientation(event, true);
+            return;
+        }
+        // A separate compass stream must never replace a relative gyro frame.
+        if (!this.axes || time < this.lastOrientation - MAX_GYRO_GAP_MS ||
+            time - this.lastAttitudeEvidence > MAX_SAMPLE_GAP_MS ||
+            this.unobservedRotation > MAX_UNOBSERVED_ROTATION_DEG) return;
+        this.observeCompass(event, time);
+        this.recordForward(time);
+        this.publishHeading(this.currentHeading(), false, time);
     }
 
     publishHeading(heading, referenceReset = false, time = this.target.performance.now()) {
-        if (!referenceReset && this.publishedHeading === heading) return;
+        const origin = this.compass.origin;
+        if (!referenceReset && this.publishedHeading === heading && this.publishedOrigin === origin) return;
         this.publishedHeading = heading;
-        this.onHeading?.(heading, referenceReset, time);
+        this.publishedOrigin = origin;
+        this.onHeading?.(heading, referenceReset, time, origin);
     }
 
     forwardAt(time) {
         return this.forwardHistory.at(time);
+    }
+
+    // The GPS antenna moves around the CG as the aircraft turns. Match its
+    // rotational velocity in the fixed sensor frame to the time of the fix.
+    rotationalVelocityAt(time) {
+        if (!Number.isFinite(time)) return null;
+        const history = this.armVelocities;
+        const i = history.findLastIndex(sample => sample.time <= time);
+        if (i < 0) return null;
+        const a = history[i], b = history[i + 1];
+        if (!b) return time - a.time <= ARM_WINDOW_MS ? { east: a.east, north: a.north, up: a.up } : null;
+        const f = (time - a.time) / (b.time - a.time);
+        return { east: a.east + f * (b.east - a.east), north: a.north + f * (b.north - a.north),
+            up: a.up + f * (b.up - a.up) };
     }
 
     toReference(deviceVector) {
@@ -170,7 +250,8 @@ export class MotionSensorManager {
     }
 
     recordForward(time) {
-        if (!this.axes || !this.yaw || !this.forward) return;
+        // Dated aircraft poses are only for GPS and pressure corrections.
+        if (this.ins || !this.axes || !this.yaw || !this.forward) return;
         const [east, north, up] = this.toReference(this.forward);
         this.forwardHistory.add(time, { east, north, up });
     }
@@ -187,7 +268,10 @@ export class MotionSensorManager {
         const velocity = this.toReference(cross(omega, this.forward).map(v => v * PILOT_FORWARD_OFFSET_M));
         const forward = this.toReference(this.forward);
         const samples = this.armSamples;
-        if (samples.length && time - samples.at(-1).time > MAX_GYRO_GAP_MS) samples.length = 0;
+        if (samples.length && time - samples.at(-1).time > MAX_GYRO_GAP_MS) {
+            samples.length = 0;
+            this.armVelocities.length = 0;
+        }
         samples.push({ time, acceleration, velocity, forward });
         // Keep three intervals for the gyro consistency check on slower devices.
         // Compute acceleration over the short window independently.
@@ -218,8 +302,12 @@ export class MotionSensorManager {
                 0.020 * Math.max(Math.hypot(...origin.velocity), Math.hypot(...velocity));
             if (Math.hypot(...disagreement) > tolerance) return null;
         }
-        if (samples.every(s => s.velocity.every(v => Math.abs(v) < 1e-10))) return acceleration;
-        if (span < MIN_ARM_WINDOW_MS) return null;
+        const stationaryArm = samples.every(s => s.velocity.every(v => Math.abs(v) < 1e-10));
+        if (!stationaryArm && span < MIN_ARM_WINDOW_MS) return null;
+        const history = this.armVelocities;
+        history.push({ time, east: velocity[0], north: velocity[1], up: velocity[2] });
+        while (history[0].time < time - VELOCITY_HISTORY_MS) history.shift();
+        if (stationaryArm) return acceleration;
         return impulse.map((value, i) => (value - (velocity[i] - first.velocity[i])) * 1000 / span);
     }
 
@@ -246,7 +334,7 @@ export class MotionSensorManager {
         return Number.isFinite(time) && age >= -5 && age <= MAX_SAMPLE_GAP_MS ? time : null;
     }
 
-    handleOrientation(event) {
+    handleOrientation(event, fallback = false) {
         const time = this.eventTime(event);
         if (time === null || (this.lastOrientation !== null && time < this.lastOrientation)) return;
         this.checkReferenceGap(time);
@@ -259,9 +347,23 @@ export class MotionSensorManager {
             return;
         }
         const absolute = event.absolute === true;
-        if (this.frameIsAbsolute !== null && this.frameIsAbsolute !== absolute) {
+        const switchingToRelative = this.absoluteFallback && !fallback;
+        const gyroYaw = absolute && this.frameIsAbsolute && !this.geographicFrame &&
+            this.gyroReady && time - this.lastMotion <= MAX_GYRO_GAP_MS;
+        if ((switchingToRelative || gyroYaw) && this.axes && this.currentHeading() !== null) {
+            // Some browsers provide only magnetic attitude. Keep the yaw
+            // advanced by the gyro, using the new absolute sample for tilt
+            // and slow drift correction only. Also preserve yaw if the first
+            // absolute event arrived before the relative stream.
+            this.pendingHeading = this.currentHeading() ?? 0;
+            this.yaw = null;
+            this.gyroThrough = gyroYaw ? this.lastMotion : null;
+        } else if (this.frameIsAbsolute !== null && this.frameIsAbsolute !== absolute) {
             this.loseReference(time);
+        } else {
+            this.gyroThrough = null;
         }
+        this.absoluteFallback = fallback;
         this.frameIsAbsolute = absolute;
         this.axes = referenceAxes(event.alpha, event.beta, event.gamma);
         this.lastOrientation = time;
@@ -269,6 +371,7 @@ export class MotionSensorManager {
         this.unobservedRotation = 0;
         this.rotationSinceAttitude = [0, 0, 0];
         this.alignHeading();
+        this.observeCompass(event, time);
         this.recordForward(time);
         this.publishHeading(this.currentHeading(), false, time);
     }
@@ -284,6 +387,8 @@ export class MotionSensorManager {
         this.lastMotion = time;
         const rate = event.rotationRate;
         if (!rate || ![rate.alpha, rate.beta, rate.gamma].every(Number.isFinite)) {
+            this.gyroReady = false;
+            this.gyroThrough = null;
             // A recent orientation still supplies HDG. A fresh attitude is
             // required before this gyro can confirm it for motion again.
             this.unobservedRotation = Infinity;
@@ -296,8 +401,21 @@ export class MotionSensorManager {
             this.signalUnavailable();
             return;
         }
+        this.gyroReady = previous !== null && time - previous <= MAX_GYRO_GAP_MS;
         const rotationRate = Math.hypot(rate.alpha, rate.beta, rate.gamma);
         if (this.axes && time >= this.lastOrientation) {
+            if (this.gyroThrough !== null && this.gyroReady && this.forward && this.yaw) {
+                // Account for the part of this rate interval before the most
+                // recent absolute tilt sample. Relative attitude already
+                // contains this turn and must never receive it a second time.
+                const seconds = Math.max(0, this.lastOrientation - this.gyroThrough) / 1000;
+                const turned = advance(this.forward, [rate.alpha * seconds, rate.beta * seconds, rate.gamma * seconds]);
+                const { east, north } = this.axes;
+                const before = azimuth(dot(east, this.forward), dot(north, this.forward));
+                const after = azimuth(dot(east, turned), dot(north, turned));
+                if (before !== null && after !== null) this.adjustYaw(signedAngle(after - before));
+            }
+            this.gyroThrough = null;
             // Browsers may only report attitude when it changes. Integrate the
             // small signed rotations so alternating vibration doesn't look like
             // a continuous turn. Latch a significant excursion until a new
@@ -313,6 +431,7 @@ export class MotionSensorManager {
             if (this.unobservedRotation <= MAX_UNOBSERVED_ROTATION_DEG) {
                 this.lastAttitudeEvidence = time;
                 this.recordForward(time);
+                this.publishHeading(this.currentHeading(), false, time);
             } else {
                 this.forwardHistory.invalidate(time);
                 this.publishHeading(null, false, time);
@@ -355,7 +474,7 @@ export class MotionSensorManager {
         const ay = sign * a.y - (bias?.device[1] ?? 0);
         const az = sign * a.z - (bias?.device[2] ?? 0);
         const acceleration = [ax, ay, az];
-        const corrected = this.walkTest ? this.toReference(acceleration) : this.accelerationAtCenter(time, acceleration, rate);
+        const corrected = this.ins ? this.toReference(acceleration) : this.accelerationAtCenter(time, acceleration, rate);
         if (!corrected) {
             this.signalUnavailable();
             return;
@@ -388,7 +507,7 @@ export class MotionSensorManager {
 
     checkReferenceGap(time) {
         if (this.lastAttitudeEvidence !== null && time - this.lastAttitudeEvidence > RECALIBRATION_GAP_MS &&
-            (this.inFlight || this.walkTest || this.frameIsAbsolute === false)) this.loseReference(time);
+            (this.inFlight || this.ins || this.frameIsAbsolute === false)) this.loseReference(time);
     }
 
     loseReference(time) {
@@ -396,11 +515,18 @@ export class MotionSensorManager {
         this.armSamples = [];
         this.forwardHistory.clear();
         this.frameIsAbsolute = null;
+        this.compass = new CompassReference();
+        this.absoluteFallback = false;
+        this.gyroReady = false;
+        this.gyroThrough = null;
         this.axes = null;
         this.yaw = null;
         // A new local frame can still track turns. Its acceleration cannot
         // carry the former geographic calibration or its ENU bias.
-        this.inFlight = !this.walkTest;
+        this.inFlight = !this.ins;
+        // Recheck the new provider's gravity convention before using its
+        // samples for a fresh INS calibration.
+        if (this.ins) this.accelerationSign = null;
         this.geographicFrame = false;
         this.pendingHeading = 0;
         this.bias = null;
@@ -409,6 +535,7 @@ export class MotionSensorManager {
     }
 
     signalUnavailable() {
+        this.armVelocities.length = 0;
         if (this.unavailable) return;
         this.unavailable = true;
         this.onUnavailable();
@@ -417,19 +544,22 @@ export class MotionSensorManager {
     stop() {
         if (this.active) {
             this.target.removeEventListener('deviceorientation', this.handleOrientation);
+            this.target.removeEventListener('deviceorientationabsolute', this.handleAbsolute);
             this.target.removeEventListener('devicemotion', this.handleMotion);
             this.target.clearInterval(this.watchdog);
         }
         this.active = false;
         this.forwardHistory.clear();
+        this.armVelocities.length = 0;
         this.armSamples = [];
         this.inFlight = false;
-        this.walkTest = false;
+        this.ins = false;
         this.geographicFrame = false;
         this.bias = null;
         this.axes = null;
         this.yaw = null;
         this.pendingHeading = null;
         this.publishedHeading = null;
+        this.publishedOrigin = null;
     }
 }
