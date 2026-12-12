@@ -5,8 +5,6 @@ import { VerticalTrend } from './VerticalTrend.js';
 import { gpsFixAtCG, LocalPosition } from './LocalPosition.js';
 import { magneticBearing, magneticToTrue, normalizeHeading, signedAngle } from './MagneticHeading.js';
 
-const INS_SPEED_SCALE = 2;
-
 function rotateHorizontal({ east, north }, degrees) {
     const angle = degrees * Math.PI / 180;
     const cos = Math.cos(angle), sin = Math.sin(angle);
@@ -334,6 +332,7 @@ export class HoverAssistant {
         if (!['ins', 'hybrid', 'gps'].includes(mode) || mode === this.mode) return;
         const wasINS = this.ins;
         this.mode = mode;
+        this.horizontal.setHybrid(this.hybrid);
         this.vertical.setMode(mode);
         this.uiManager.updateMenu(mode, this.trackingRequested);
         if (!this.trackingRequested) return;
@@ -579,8 +578,7 @@ export class HoverAssistant {
         if (this.groundCalibrationFailed) status = 'Ground calibration failed · ' + status;
         if (this.sampleRate !== null) status += ` · ${this.sampleRate} Hz`;
         if (this.ins) {
-            this.displayManager.setMotionTrend(Number.isFinite(this.measuredHeading) ? horizontal : null,
-                INS_SPEED_SCALE);
+            this.displayManager.setMotionTrend(Number.isFinite(this.measuredHeading) ? horizontal : null);
             this.uiManager.showTrends(horizontal, vertical, status, false, true);
         } else {
             this.showAircraftTrends(horizontal, vertical, status);

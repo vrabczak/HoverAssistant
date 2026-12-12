@@ -1,3 +1,6 @@
+import { RotorVibration } from './RotorVibration.js';
+import { MotionConfirmation } from './MotionConfirmation.js';
+
 // All times are monotonic milliseconds. The caller supplies horizontal, gravity-free
 // acceleration in earth axes (m/s²). The output is a short-term velocity trend.
 const BLOCK_MS = 140;
@@ -18,9 +21,10 @@ const INS_CALIBRATION_MS = 750;
 const INS_MIN_ACCELERATION = 0.07;
 const INS_NOISE_LIMIT_FLOOR = 1.8;
 const INS_MIN_SPEED = 0.055;
+const HYBRID_VERTICAL_CONFIRM_ACCELERATION = 0.15;
 
-function emptyBlock() {
-    return { ms: 0, east: 0, north: 0, energy: 0, samples: 0 };
+function emptyBlock(filtered) {
+    return { ms: 0, east: 0, north: 0, energy: 0, samples: 0, points: filtered ? [] : null };
 }
 
 export class MotionEstimator {
@@ -31,15 +35,41 @@ export class MotionEstimator {
         this.profile = null;
         this.inFlight = false;
         this.ins = false;
+        this.hybrid = false;
         this.reset();
+    }
+
+    setHybrid(enabled) {
+        if (this.hybrid === enabled) return;
+        this.hybrid = enabled;
+        this.resetFilters();
+    }
+
+    resetFilters() {
+        const enabled = this.ins || this.hybrid;
+        this.rotor = enabled ? new RotorVibration() : null;
+        this.confirmation = enabled ? new MotionConfirmation() : null;
+        this.block = emptyBlock(enabled);
+        this.accelerationWindow = [];
+        this.acceleration = null;
+    }
+
+    // Pressure can independently confirm a change of vertical speed. Require
+    // two consecutive IMU blocks to agree with the pressure curvature.
+    confirmVertical(acceleration, time) {
+        const pending = this.confirmation?.pending;
+        if (!this.hybrid || !this.vertical || !pending || pending.length < 2 ||
+            Math.abs(time - pending.at(-1).timestamp) > MAX_SAMPLE_GAP_MS ||
+            Math.abs(acceleration) < HYBRID_VERTICAL_CONFIRM_ACCELERATION) return;
+        if (pending.slice(-2).every(b => Math.abs(b.east - acceleration) <= 0.3 * Math.abs(acceleration))) {
+            this.publishBlocks(this.confirmation.confirm());
+        }
     }
 
     reset() {
         this.clearTrend();
         this.referenceLost = this.vertical && !this.ins && !!this.profile;
-        this.accelerationWindow = [];
-        this.acceleration = null;
-        this.block = emptyBlock();
+        this.resetFilters();
         this.previousTime = null;
         this.recoverAt = 0;
         this.quality = 'waiting';
@@ -79,9 +109,7 @@ export class MotionEstimator {
     rejectMotion(time) {
         this.clearTrend();
         if (this.vertical && !this.ins && this.profile) this.referenceLost = true;
-        this.accelerationWindow = [];
-        this.acceleration = null;
-        this.block = emptyBlock();
+        this.resetFilters();
         this.quality = 'uncertain';
         this.recoverAt = time + 450;
         if (this.calibrationRun) {
@@ -111,6 +139,7 @@ export class MotionEstimator {
         block.north += north * dt;
         block.energy += (east * east + north * north) * dt;
         block.samples++;
+        block.points?.push({ timestamp, dt, east, north });
         const blockMs = this.ins ? INS_BLOCK_MS : BLOCK_MS;
         if (block.ms < blockMs || (this.ins && block.samples < 2)) return this.getState(timestamp);
 
@@ -119,33 +148,54 @@ export class MotionEstimator {
         const meanEast = block.east / block.ms;
         const meanNorth = block.north / block.ms;
         const noise = Math.sqrt(Math.max(0, block.energy / block.ms - meanEast ** 2 - meanNorth ** 2));
-        this.block = emptyBlock();
-        if (block.samples < 2) {
+        this.block = emptyBlock(this.rotor);
+        const limit = this.profile?.maxNoise ?? (this.inFlight ? FLIGHT_MAX_NOISE : 1.45);
+        // Even a perfectly periodic signal can exceed the usable sensor range.
+        // Keep a raw guard independent of the fit and the residual noise test.
+        const rawLimit = this.calibrationRun ? 2.4 : this.rotor ? Math.max(INS_NOISE_LIMIT_FLOOR, limit) : limit;
+        if (block.samples < 2 || noise > rawLimit) {
             this.rejectMotion(timestamp);
-        } else if (this.calibrationRun) {
-            this.calibrate(timestamp, block.ms, meanEast, meanNorth, noise);
-        } else if (noise > (this.profile?.maxNoise ?? (this.inFlight ? FLIGHT_MAX_NOISE : 1.45))) {
-            this.rejectMotion(timestamp);
-        } else {
-            this.quality = 'good';
-            const correctedEast = meanEast - (this.profile?.east ?? 0);
-            const correctedNorth = meanNorth - (this.profile?.north ?? 0);
-            const minimum = this.profile?.minAcceleration ?? (this.inFlight ? FLIGHT_MIN_ACCELERATION : 0.15);
-            const aircraft = this.onAccelerationBlock && !this.ins;
-            const ringThreshold = aircraft && this.inFlight ? 0.10 : minimum;
-            this.filterAcceleration(correctedEast, correctedNorth, block.ms, Math.max(ringThreshold, noise * 0.35));
-            if (this.onAccelerationBlock && (aircraft || this.integrateTrend)) {
-                // Feed the validated mean, including gentle sustained acceleration.
-                // The display deadband must not erase a gradual change of speed.
-                this.onAccelerationBlock({ timestamp, ms: block.ms, east: correctedEast, north: correctedNorth, noise });
-            }
-            // The vertical filter also needs the calibrated, stand-alone IMU
-            // estimate when its absolute references disappear.
-            if (!aircraft || this.integrateTrend) {
-                this.integrate(timestamp, block.ms, correctedEast, correctedNorth, minimum);
+            return this.getState(timestamp);
+        }
+        const blocks = this.rotor ? this.rotor.add({ timestamp, ms: block.ms, points: block.points }) :
+            [{ timestamp, ms: block.ms, east: meanEast, north: meanNorth, noise }];
+        if (this.inFlight && blocks.length > 1) this.confirmation.setReference(blocks);
+        for (const sample of blocks) {
+            if (this.calibrationRun) {
+                this.calibrate(sample.timestamp, sample.ms, sample.east, sample.north, sample.noise);
+                if (this.calibration === 'failed') break;
+            } else if (sample.noise > limit) {
+                this.rejectMotion(timestamp);
+                break;
+            } else {
+                this.acceptBlock(sample);
             }
         }
         return this.getState(timestamp);
+    }
+
+    acceptBlock(sample) {
+        this.quality = 'good';
+        sample.east -= this.profile?.east ?? 0;
+        sample.north -= this.profile?.north ?? 0;
+        // Keep small changes available to the Hybrid height and bias filter.
+        const threshold = this.hybrid && this.vertical ? HYBRID_VERTICAL_CONFIRM_ACCELERATION :
+            this.profile?.minAcceleration ?? 0.10;
+        this.publishBlocks(this.confirmation ? this.confirmation.add(sample, threshold) : [sample]);
+    }
+
+    publishBlocks(blocks) {
+        const minimum = this.profile?.minAcceleration ?? (this.inFlight ? FLIGHT_MIN_ACCELERATION : 0.15);
+        const aircraft = this.onAccelerationBlock && !this.ins;
+        const ringThreshold = aircraft && this.inFlight ? 0.10 : minimum;
+        for (const block of blocks) {
+            const { timestamp, ms, east, north, noise } = block;
+            this.filterAcceleration(east - (this.confirmation?.east ?? 0), north - (this.confirmation?.north ?? 0),
+                ms, Math.max(ringThreshold, noise * 0.35));
+            // The display deadband must not erase gradual changes of speed.
+            if (this.onAccelerationBlock && (aircraft || this.integrateTrend)) this.onAccelerationBlock(block);
+            if (!aircraft || this.integrateTrend) this.integrate(timestamp, ms, east, north, minimum);
+        }
     }
 
     calibrate(time, ms, east, north, noise) {

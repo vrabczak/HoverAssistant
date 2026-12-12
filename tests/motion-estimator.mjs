@@ -42,7 +42,7 @@ test('horizontal acceleration starts the trend, steady travel coasts, opposing a
     }
 });
 
-test('INS calibration and detection of a gentle start each take under one second', () => {
+test('INS calibrates in under a second and confirms a gentle start between one and two seconds', () => {
     for (const step of [10, 20, 40, 60, 100]) {
         for (const offset of [0, 60, 100, 120, 180]) {
             const sim = simulation(step);
@@ -54,12 +54,107 @@ test('INS calibration and detection of a gentle start each take under one second
             sim.run(3300 + offset, t => [idle(t), 0.01]);
 
             const start = sim.time / 1000;
-            // Leave up to 100 ms for the app's display refresh.
-            const launch = sim.run(900, t => [idle(t) + 0.035 + 0.14 * (t - start), 0.01]);
+            const ramp = t => [idle(t) + 0.035 + 0.14 * (t - start), 0.01];
+            assert.ok(sim.run(900, ramp).every(s => !s.active));
+            const launch = sim.run(900, ramp);
             const detected = launch.some(state => state.active && state.acceleration?.east >= 0.05);
             assert.ok(detected, `gentle start at ${step} ms sensor interval with ${offset} ms offset`);
         }
     }
+});
+
+test('INS resolves a gentle start across the Mi-8 rotor speed range with sample jitter', () => {
+    for (const [hz, ratio] of [[50, 0.95], [50, 0.975], [50, 1], [60, 1], [60, 1.035], [60, 1.05]]) {
+        const filter = new MotionEstimator();
+        filter.startCalibration(0, { ins: true });
+        let state, detected = false;
+        for (let i = 0; i <= 6 * hz; i++) {
+            // Jitter the sample times, keeping both tones tied to elapsed time.
+            const timestamp = i * 1000 / hz + 0.6 * Math.sin(i * 1.7);
+            const phase = 2 * Math.PI * (192 / 60) * ratio * timestamp / 1000;
+            const push = timestamp >= 4000 && timestamp < 5500 ? 0.2 : 0;
+            state = filter.updateMotion({
+                timestamp, rotationRate: 0,
+                east: 0.02 + push + 0.3 * Math.sin(phase) + 1.2 * Math.sin(5 * phase),
+                north: -0.04 + 0.18 * Math.cos(phase) + 0.6 * Math.cos(5 * phase)
+            });
+            if (timestamp >= 1000) assert.equal(state.calibration, 'calibrated', `${hz} Hz`);
+            if (timestamp < 5000) assert.equal(state.active, false);
+            else if (push && state.active && state.acceleration?.east > 0.1) detected = true;
+        }
+        assert.ok(detected, `missed start at ${hz} Hz, ${ratio * 192} rpm`);
+        assert.ok(Math.abs(state.east - 0.3) < 0.06 && Math.abs(state.north) < 0.04);
+    }
+});
+
+test('Hybrid ground calibration rejects the rotor tone but does not fit an undersampled blade tone', () => {
+    for (const step of [20, 25, 40]) {
+        const blocks = [];
+        const sim = simulation(step, { onAccelerationBlock: b => blocks.push(b) });
+        sim.filter.setHybrid(true);
+        sim.filter.startCalibration(0);
+        sim.run(8000, t => [0.3 * Math.sin(2 * Math.PI * 3.2 * t) + 0.5 * Math.cos(2 * Math.PI * 16 * t), 0]);
+        assert.equal(sim.state.calibration, 'calibrated');
+        assert.ok(blocks.length > 10);
+        const residual = blocks.reduce((sum, b) => sum + b.noise, 0) / blocks.length;
+        if (step === 40) assert.ok(residual > 0.2, '25 Hz sampling cannot resolve 16 Hz');
+        else assert.ok(residual < 1e-6);
+    }
+});
+
+test('INS rejects excessive vibration even at the blade passage frequency', () => {
+    const sim = simulation();
+    sim.filter.startCalibration(sim.time, { ins: true });
+    sim.run(1200);
+    sim.run(1300, () => [0.6, 0]);
+    assert.ok(sim.state.active);
+    sim.run(1000, t => [5 * Math.sin(2 * Math.PI * 16 * t), 0]);
+    assert.equal(sim.state.quality, 'uncertain');
+    assert.equal(sim.state.active, false);
+});
+
+test('short opposing thigh impulses never move the marker or overwrite a coasting INS speed', () => {
+    for (const step of [10, 20, 40]) {
+        for (const duration of [200, 400, 480]) {
+            const sim = simulation(step);
+            sim.filter.startCalibration(0, { ins: true });
+            sim.run(1800);
+            for (const moving of [false, true]) {
+                if (moving) {
+                    sim.run(1400, () => [0, 0.4]);
+                    sim.run(500);
+                    assert.ok(sim.state.north > 0.5);
+                }
+                const initial = sim.state;
+                const shift = [
+                    ...sim.run(duration, () => [1.2, 0.6]),
+                    ...sim.run(duration, () => [-1.1, -0.5]),
+                    ...sim.run(1300)
+                ];
+                for (const state of shift) {
+                    assert.equal(state.quality, 'good');
+                    assert.equal(state.active, initial.active);
+                    assert.ok(Math.hypot(state.east - initial.east, state.north - initial.north) < 0.04);
+                    assert.deepEqual(state.acceleration, { east: 0, north: 0 });
+                }
+            }
+        }
+    }
+});
+
+test('a gap or a mode change discards pending Hybrid motion', () => {
+    const blocks = [];
+    const sim = simulation(20, { onAccelerationBlock: b => blocks.push(b) });
+    sim.filter.setHybrid(true);
+    sim.filter.startInFlight(0);
+    sim.run(1400);
+    sim.run(700, () => [0.8, 0]);
+    sim.filter.updateMotion({ timestamp: sim.time + 400, east: 0, north: 0, rotationRate: 0 });
+    sim.run(2000);
+    sim.run(700, () => [0, 0.8]);
+    sim.filter.setHybrid(false);
+    sim.run(1600);
+    assert.ok(blocks.every(b => b.east === 0 && b.north === 0));
 });
 
 test('INS mode detects a slow five-metre walk from rest without a GPS fix', () => {
@@ -82,9 +177,9 @@ test('INS mode detects a slow five-metre walk from rest without a GPS fix', () =
             return [0.02 + acceleration + sway * 0.42 * Math.sin(2 * Math.PI * 1.4 * elapsed),
                 0.01 + sway * 0.25 * Math.cos(2 * Math.PI * 0.7 * elapsed)];
         };
-        const startStates = sim.run(600, walk);
+        const startStates = sim.run(1500, walk);
         assert.ok(startStates.some(s => s.acceleration?.east > 0.25 && s.east > 0.10));
-        const cruise = sim.run(6500, walk).slice(Math.ceil(1100 / step));
+        const cruise = sim.run(5600, walk).slice(Math.ceil(200 / step));
         assert.ok(cruise.every(s => s.east > 0.4 && s.speed < 0.95));
         sim.run(Math.round(end * 1000) - 7100, walk);
         sim.run(400, atRest);
@@ -102,7 +197,7 @@ test('INS estimates ignore position fixes, including their timestamps, throughou
     assert.equal(sim.state.calibration, 'collecting');
     sim.run(600);
     assert.equal(sim.state.calibration, 'calibrated');
-    sim.run(1000, () => [0.6, 0]);
+    sim.run(1300, () => [0.6, 0]);
     assert.ok(sim.state.active);
     const before = sim.state;
     assert.deepEqual(sim.filter.updatePosition(unrelatedFix), before);
@@ -116,7 +211,7 @@ test('INS estimates ignore position fixes, including their timestamps, throughou
     sim.run(60000);
     assert.equal(sim.state.active, false);
     assert.equal(sim.state.calibration, 'calibrated');
-    sim.run(900, () => [0, -0.15]);
+    sim.run(1300, () => [0, -0.15]);
     assert.ok(sim.state.north < -0.1);
 });
 
@@ -135,7 +230,7 @@ test('INS integrates locally and resumes forwarding acceleration only after retu
     const sim = simulation(20, { onAccelerationBlock: block => blocks.push(block) });
     sim.filter.startCalibration(sim.time, { ins: true });
     sim.run(1000);
-    sim.run(1000, () => [0.2, 0]);
+    sim.run(1300, () => [0.2, 0]);
     assert.ok(sim.state.east > 0.15);
     assert.equal(blocks.length, 0);
     sim.filter.startInFlight(sim.time);

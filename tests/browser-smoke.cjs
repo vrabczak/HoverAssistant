@@ -1,6 +1,6 @@
 // Build first, then run: node tests/browser-smoke.cjs [path-to-Chrome-or-Edge]
 // A local, isolated Chromium profile exercises the production UI with synthetic sensors.
-// Set HOVER_SCREENSHOTS=1 to save both vertical speed layouts under dist/.
+// Set HOVER_SCREENSHOTS=1 to save the speed indicators under dist/.
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
@@ -408,8 +408,12 @@ async function run() {
         await waitFor(async () => {
             const arrow = await velocityPaint();
             return (await text('trend-value')) === '3.0 m/s' && arrow.count > 4 && arrow.rgb[2] > arrow.rgb[0] &&
-                arrow.x > 4 && Math.abs(arrow.y) < arrow.x * 0.2;
-        }, 'GPS gives an eastward velocity on the initial fix');
+                arrow.right > arrow.width * 0.39 && Math.abs(arrow.y) < arrow.x * 0.2;
+        }, '3 m/s GPS velocity reaches the eastern rim on the initial fix');
+        if (process.env.HOVER_SCREENSHOTS === '1') {
+            const { data } = await send('Page.captureScreenshot', { format: 'png' });
+            await fs.writeFile(path.join(dist, 'horizontal-3.png'), Buffer.from(data, 'base64'));
+        }
         assert.match(await text('motion-status'), /GPS/);
         assert.equal(await text('horizontal-label'), 'Horizontal speed');
         await checkAccelerationRing(false);
@@ -429,7 +433,8 @@ async function run() {
         await fix(0, 3, 3);
         await waitFor(async () => {
             const arrow = await velocityPaint();
-            return arrow.y < -4 && Math.abs(arrow.x) < 3;
+            // 90° true track is 4.5° right of the 80° magnetic heading.
+            return arrow.y < -4 && Math.abs(Math.atan2(arrow.x, -arrow.y) * 180 / Math.PI - 4.5) < 2;
         }, 'manual magnetic heading turns the GPS arrow toward the nose');
         await dragHeading();
         await expectHeading(90);
@@ -695,7 +700,7 @@ async function run() {
         await waitFor(velocityAbsent, 'Hybrid velocity clears when GPS speed is stale');
         await fix(35, 5, 14, 0, 355.5); // HDG 260° M + 5.5° declination + 90° right.
         await evaluate('window.accel = {x:5,y:0,z:0}');
-        await waitFor(async () => parseFloat(await text('trend-value')) >= 12, 'numeric speed beyond the 10 m/s compass scale');
+        await waitFor(async () => parseFloat(await text('trend-value')) >= 12, 'numeric speed beyond the 3 m/s compass scale');
         const rimArrow = await velocityPaint(), rimRing = await checkAccelerationRing(true);
         for (const [radius, symbol] of [[rimArrow.right, rimArrow], [rimRing.x, rimRing]]) {
             assert.ok(radius > symbol.width * 0.29 && radius < symbol.width / 2 - 3,
@@ -810,7 +815,8 @@ async function run() {
             const speed = parseFloat(document.getElementById('trend-value').textContent);
             return acceleration >= 0.1 && speed >= 0.1 && performance.now() - insMotionStartedAt;
         })()`), 'gentle walking acceleration and speed without GPS');
-        assert.ok(detectionTime <= 1000, `walking readouts took ${Math.round(detectionTime)} ms`);
+        assert.ok(detectionTime >= 1000 && detectionTime < 1800,
+            `expected a confirmed INS start in the second second, took ${Math.round(detectionTime)} ms`);
         await waitFor(async () => {
             const arrow = await velocityPaint();
             return arrow.count > 4 && arrow.rgb[2] > arrow.rgb[0];

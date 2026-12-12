@@ -208,8 +208,8 @@ export class UIManager {
             if (active) el.modeLabel.textContent = button.textContent;
         }
         el.modeDescription.textContent = {
-            ins: 'Motion sensors and optional barometer. GPS is paused. Hold still for a second to calibrate.',
-            hybrid: 'GPS, motion sensors and optional barometer. To calibrate, stay still on the ground for 4 seconds.',
+            ins: 'Sensor test with GPS paused. Hold still for 1 s to calibrate. Mi-8 filter checks new motion for about 1 s.',
+            hybrid: 'GPS and Mi-8 motion filter. New acceleration takes about 1 s to confirm. For calibration, stay still on the ground for 4 s.',
             gps: 'Uses GPS speed and track. Vertical speed also uses the barometer when available.'
         }[mode];
         el.menuStart.hidden = tracking;

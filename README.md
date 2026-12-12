@@ -11,7 +11,7 @@ A single-page web application that shows a helicopter’s estimated position rel
 - **Magnetic heading** from the device compass and gyroscope, with a manual offset shared by all three modes
 - **Day/Night theme system** with automatic detection and manual toggle
 - **Visual grid display** (1-meter scale, 5-meter range)
-- **Concentric circles** at radii of 1, 2, 3 and 4 meters inside the 5-meter compass ring
+- **Horizontal speed scale** with rings at 1 and 2 m/s and a full-length arrow at 3 m/s
 - **Aircraft-centered display** with a house showing the direction back to the marked point
 - **Heading-relative navigation** with the marked point on the nose-up compass once magnetic heading is set
 - **Cardinal direction labels** (N/S/E/W) that rotate with compass orientation
@@ -57,6 +57,14 @@ A single-page web application that shows a helicopter’s estimated position rel
 
 While tracking in **INS** or **Hybrid**, choose **Menu → Calibrate** to recalibrate without entering a heading. Keep the device stationary until calibration finishes. For Hybrid, calibrate on the ground under normal vibration for about four seconds.
 
+### Mi-8 vibration and tablet movement
+
+Hybrid and the INS test mode assume five blades and **192 rpm ±5%**. The app estimates rotor vibration at **3.04–3.36 Hz** and blade passage at **15.2–16.8 Hz**. It fits both components together using accelerometer timestamps over about two revolutions and subtracts them before calibration and velocity integration. The blade passage fit needs at least 40 samples per second. The app has no tachometer input. Rapid changes in rpm, undersampling and an unstable mount can leave residual vibration.
+
+After a quiet interval, the app holds a new horizontal acceleration for about **one second**. If braking cancels the initial push to within 20% of the total impulse, the filter discards the pair. Otherwise it includes the first second in the velocity estimate and follows continuing acceleration and braking without another wait. The time needed to finish a sample block and refresh the display adds a small delay. A brief real maneuver can resemble a thigh movement, and a shift during sustained acceleration can still pass through.
+
+The same check applies to vertical INS motion. Hybrid passes gentle vertical changes below 0.15 m/s² directly to the height filter. A consistent pressure change can confirm stronger vertical motion sooner.
+
 ### Aircraft heading and position
 
 All three modes share the same heading estimate. A valid compass reading establishes magnetic north. The gyroscope tracks turns, and a complementary filter slowly corrects gyro drift using the compass while rejecting sudden magnetic spikes. GPS track never sets HDG.
@@ -83,6 +91,10 @@ The app checks for a stuck track against recent positions in the same reference 
 
 **Hybrid** feeds the same CG velocity into a Kalman filter with horizontal acceleration from the inertial measurement unit (IMU). When the filter lacks a usable motion reference, the app falls back to the GPS estimate.
 
+In Hybrid, a new accepted GPS velocity sets the estimate at its capture time. The app then integrates only the acceleration after that time. A change of at least 0.05 m/s in the horizontal vector, or a transition to or from zero, establishes a new reference. If GPS repeats the same value during confirmed movement, its correction weight decreases exponentially with the time since the last change (0.65 s time constant). This also applies to repeated zeros. A zero reading alone cannot establish that the aircraft is on the ground. Steady speed does not decay simply because GPS repeats it.
+
+GPS continues to update during the one-second motion check. The app reprocesses overlapping measurements in time order when the check finishes. These settings are experimental. The browser does not report how much smoothing its velocity provider applies. Verify response time and accuracy against independent measurements on the intended device and aircraft before relying on the indication.
+
 Both modes require fresh GPS velocity. A missing or invalid speed, a location error or a fix older than three seconds clears the speed and arrow. The arrow stays hidden at rest, when track is missing or when the filtered direction is uncertain. If rotation accounts for the tablet speed while the CG positions remain clustered and the reported track implies substantial translation, the app suppresses the conflicting velocity.
 
 The browser chooses its location sources and provides no accuracy value for speed or track. The filter uses assumed noise levels and estimates acceleration bias on each horizontal axis. Its direction check cannot guarantee a particular accuracy. The three-second limit and filter parameters need validation on the intended device.
@@ -90,14 +102,14 @@ The browser chooses its location sources and provides no accuracy value for spee
 ### Display Elements
 
 - **Aircraft** stays at the center. The house represents the marked reference and moves in the direction back to it.
-- **Green grid:** 1-meter scale grid extending 5 meters in each direction
-- **Green circles:** Distance rings at 1m, 2m, 3m, and 4m radius
-- **Compass ring:** Outer 5m circle with interactive heading selection
+- **Grid** lines are 1 meter apart and extend 5 meters in each direction.
+- **Green rings** labeled **1** and **2** mark horizontal speeds of 1 and 2 m/s.
+- **Compass ring** lets you drag to adjust the heading.
 - **N/S/E/W labels** show magnetic cardinal directions and rotate with the selected heading.
 - **HDG (°M)** shows magnetic heading with the current offset applied.
 - **Marked point** reaches the rim at 5 m and stays there along its bearing beyond that distance. The readouts below the compass show the distance and magnetic bearing to the mark. In Hybrid without an aligned heading, the app shows the house in a separate inset with magnetic north at the top.
 - **Acceleration** is the hollow circle. Its direction gives the direction of horizontal acceleration. Its distance from center grows linearly up to 2 m/s². Above that value the circle stays at the rim and the number below continues beyond the scale.
-- **Velocity** is the horizontal movement arrow. Its tip reaches the rim at 10 m/s in GPS and Hybrid, or 2 m/s in INS. The numeric readout continues above the scale. Velocity and acceleration can point in opposite directions during braking.
+- **Velocity** is the horizontal movement arrow. Its tip reaches the rim at 3 m/s in GPS, Hybrid and INS. The numeric readout continues above the scale. Velocity and acceleration can point in opposite directions during braking.
 - **Vertical speed** uses the bar to the right of the compass. Each division is 100 ft/min. Bold ticks mark +200, 0, −500 and −1000 ft/min. The pointer stops at the scale limits and the signed number continues beyond them. A dash and hidden marker mean the rate is unknown.
 
 ### Vertical speed sources
@@ -205,7 +217,6 @@ The app includes comprehensive settings management for future extensibility:
 
 ### Display Settings
 - `gridSize`: Grid extent in meters
-- `circleCount`: Number of distance circles (4 inner + compass ring)
 - `compassSensitivity`: Drag sensitivity for heading selection
 - Animation and visual preferences
 

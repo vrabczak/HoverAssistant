@@ -203,6 +203,82 @@ for (const mode of ['gps', 'hybrid']) {
     });
 }
 
+async function motionWithSteadyGPS(t, mode, eastAcceleration, speed = 0) {
+    const { app, advance, pose } = session(t);
+    await app.setMode(mode);
+    await app.startSession();
+    const arrows = new Map();
+    // Five seconds of steady fixes. The next two fixes repeat that speed,
+    // including while the IMU confirms movement.
+    for (let ms = -4980; ms <= 2400; ms += 20) {
+        advance(20);
+        pose(0, 354.5); // True north.
+        const acceleration = { x: eastAcceleration(ms), y: 0, z: 0 };
+        app.motion.handleMotion({ timeStamp: performance.now(), acceleration,
+            accelerationIncludingGravity: { ...acceleration, z: 9.81 },
+            rotationRate: { alpha: 0, beta: 0, gamma: 0 } });
+        if (ms % 1000 === 0) app.gpsManager.emit('position', {
+            ...fix(ms * speed / 1000, 0, Date.now()), speed, heading: speed ? 90 : null
+        });
+        if (ms >= 0 && ms % 100 === 0) {
+            app.refresh();
+            arrows.set(ms, app.displayManager.trend);
+        }
+    }
+    return arrows;
+}
+
+for (const mode of ['gps', 'hybrid']) {
+    test(`${mode} speed during a sustained start under rotor vibration while GPS still reports zero`, async t => {
+        const arrows = await motionWithSteadyGPS(t, mode, ms => {
+            const phase = 2 * Math.PI * 3.2 * ms / 1000;
+            return 0.3 * Math.sin(phase) + 1.2 * Math.sin(5 * phase) + (ms > 0 ? 0.8 : 0);
+        });
+        assert.equal(arrows.get(0).active, false);
+        if (mode === 'gps') {
+            for (const arrow of arrows.values()) assert.ok(!arrow.active && arrow.speed === 0);
+        } else {
+            for (const [ms, arrow] of arrows) {
+                if (ms <= 1000) assert.equal(arrow.active, false);
+                if (ms < 1500) continue;
+                assert.ok(arrow.active && Math.hypot(arrow.east - 0.8 * ms / 1000, arrow.north) < 0.2,
+                    `at ${ms} ms got ${arrow.east} east and ${arrow.north} north`);
+            }
+        }
+    });
+}
+
+test('Hybrid detects a start as rotor speed sweeps from −5% to +5% with GPS at zero', async t => {
+    const arrows = await motionWithSteadyGPS(t, 'hybrid', ms => {
+        const seconds = (ms + 5000) / 1000;
+        // Integrate the linear frequency ramp over the 7.4 s run for continuous rotor phase.
+        const phase = 2 * Math.PI * 3.2 * (0.95 * seconds + 0.1 * seconds ** 2 / (2 * 7.4));
+        const vibration = 0.3 * Math.sin(phase) + 1.2 * Math.sin(5 * phase);
+        return vibration + 0.02 * Math.sin(87 * seconds) + (ms > 0 ? 0.8 : 0);
+    });
+    for (const [ms, arrow] of arrows) {
+        if (ms <= 1000) assert.equal(arrow.active, false);
+        if (ms < 1500) continue;
+        assert.ok(arrow.active && Math.hypot(arrow.east - 0.8 * ms / 1000, arrow.north) < 0.2,
+            `at ${ms} ms got ${arrow.east} east and ${arrow.north} north`);
+    }
+});
+
+for (const speed of [0, 1.2]) {
+    test(`Hybrid rejects a leg shift under rotor vibration while GPS reports ${speed} m/s`, async t => {
+        const arrows = await motionWithSteadyGPS(t, 'hybrid', ms => {
+            const phase = 2 * Math.PI * 3.2 * ms / 1000;
+            const shift = ms > 0 && ms < 900 ? 1.5 * Math.sin(2 * Math.PI * ms / 900) : 0;
+            return 0.105 + 0.3 * Math.sin(phase) + 0.8 * Math.cos(5 * phase) + shift;
+        }, speed);
+        for (const [ms, arrow] of arrows) {
+            assert.equal(arrow.active, speed > 0, `leg shift at ${ms} ms`);
+            assert.ok(Math.abs(arrow.speed - speed) < 0.12);
+            assert.deepEqual(arrow.acceleration, { east: 0, north: 0 });
+        }
+    });
+}
+
 test('GPS altitude survives denied motion permission and clears on poor accuracy, errors or entry to INS', async t => {
     const { app, advance } = session(t);
     delete window.DeviceOrientationEvent;

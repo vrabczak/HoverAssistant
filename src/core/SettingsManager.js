@@ -24,8 +24,6 @@ export class SettingsManager {
             display: {
                 gridSize: 5, // meters
                 gridScale: 1, // meter per unit
-                circleCount: 5,
-                circleScale: 1, // meter diameter increments
                 dotSize: 8,
                 animationSpeed: 1.0,
                 showGrid: true,
@@ -228,8 +226,6 @@ export class SettingsManager {
         return (
             typeof settings.gridSize === 'number' && settings.gridSize > 0 &&
             typeof settings.gridScale === 'number' && settings.gridScale > 0 &&
-            typeof settings.circleCount === 'number' && settings.circleCount > 0 &&
-            typeof settings.circleScale === 'number' && settings.circleScale > 0 &&
             typeof settings.dotSize === 'number' && settings.dotSize > 0 &&
             typeof settings.animationSpeed === 'number' && settings.animationSpeed > 0
         );

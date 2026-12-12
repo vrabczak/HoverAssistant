@@ -5,6 +5,7 @@ import { CompassController } from './CompassController.js';
 import { toLocalMeters } from './LocalPosition.js';
 import { magneticBearing, magneticToTrue, normalizeHeading } from './MagneticHeading.js';
 
+const FULL_SCALE_SPEED_MPS = 3;
 const CARDINALS = [
     ['N', 0, 1], ['E', 1, 0], ['S', 0, -1], ['W', -1, 0]
 ];
@@ -103,8 +104,6 @@ export class DisplayManager {
         this.settings = {
             gridSize: 5, // 5 meters
             gridScale: 1, // 1 meter per unit
-            circleCount: 5, // 5 circles
-            circleScale: 1, // 1 meter diameter increments
             gridColor: '#333',
             circleColor: '#4CAF50',
             trendColor: '#78eaff',
@@ -228,7 +227,8 @@ export class DisplayManager {
 
         // Calculate pixels per meter based on canvas size
         const rimMargin = Math.min(24, Math.max(14, canvasSize * 0.075));
-        this.pixelsPerMeter = Math.max(0, canvasSize / 2 - rimMargin) / this.settings.gridSize;
+        this.compassRadius = Math.max(0, canvasSize / 2 - rimMargin);
+        this.pixelsPerMeter = this.compassRadius / this.settings.gridSize;
 
         // Setup canvas properties
         this.ctx.imageSmoothingEnabled = true;
@@ -279,7 +279,8 @@ export class DisplayManager {
         const centerY = this.canvas.height / 2;
 
         this.drawGrid(centerX, centerY);
-        this.drawCircles(centerX, centerY);
+        this.drawSpeedRings(centerX, centerY);
+        this.drawCompassRing(centerX, centerY);
         if (this.motionTrend?.speed > 0 && (!this.motionTrend.geographic || this.mapHeading !== null)) {
             this.drawMotionTrend(centerX, centerY);
         }
@@ -343,41 +344,42 @@ export class DisplayManager {
         this.ctx.globalAlpha = 1;
     }
 
-    /**
-     * Draw concentric circles (1 meter diameter increments, 4 circles + compass)
-     */
-    drawCircles(centerX, centerY) {
-        this.ctx.strokeStyle = this.settings.circleColor;
-        this.ctx.lineWidth = 2;
-        this.ctx.globalAlpha = 0.8;
+    get maxArrowLength() {
+        // Leave room for the tip outline inside the compass rim.
+        return Math.max(0, this.compassRadius - 3);
+    }
 
-        // Draw inner circles (1m to 4m)
-        for (let i = 1; i < this.settings.circleCount; i++) {
-            const radius = i * this.settings.circleScale * this.pixelsPerMeter;
+    drawSpeedRings(centerX, centerY) {
+        const ctx = this.ctx;
+        const fontSize = Math.max(10, Math.min(16, Math.round(this.canvas.width * 0.045)));
+        ctx.font = `bold ${fontSize}px Arial`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = this.settings.circleColor;
+        for (let speed = 1; speed < FULL_SCALE_SPEED_MPS; speed++) {
+            const radius = this.maxArrowLength * speed / FULL_SCALE_SPEED_MPS;
+            ctx.strokeStyle = this.settings.circleColor;
+            ctx.lineWidth = 2;
+            ctx.globalAlpha = 0.8;
+            ctx.beginPath();
+            ctx.arc(centerX, centerY, radius, 0, 2 * Math.PI);
+            ctx.stroke();
 
-            this.ctx.beginPath();
-            this.ctx.arc(centerX, centerY, radius, 0, 2 * Math.PI);
-            this.ctx.stroke();
-
-            // Draw circle labels
-            this.ctx.fillStyle = this.settings.circleColor;
-            this.ctx.font = '12px Arial';
-            this.ctx.textAlign = 'center';
-            if (!this.motionTrend && !this.inFlightFrame) this.ctx.fillText(`${i}m`, centerX, centerY - radius - 5);
+            // Keep the labels clear of the forward and lateral axes.
+            const offset = radius * Math.SQRT1_2;
+            ctx.globalAlpha = 1;
+            ctx.strokeStyle = this.settings.backgroundColor;
+            ctx.lineWidth = 4;
+            ctx.strokeText(String(speed), centerX + offset, centerY - offset);
+            ctx.fillText(String(speed), centerX + offset, centerY - offset);
         }
-
-        this.ctx.globalAlpha = 1;
-
-        // Draw compass ring at 5m radius
-        this.compassRadius = this.settings.circleCount * this.settings.circleScale * this.pixelsPerMeter;
-        this.drawCompassRing(centerX, centerY);
     }
 
     toScreenVector(east, north, headingDegrees = this.selectedHeading ?? 0) {
         return screenVector(east, north, headingDegrees);
     }
 
-    setMotionTrend(state, speedScale = 10) {
+    setMotionTrend(state) {
         this.motionTrend = null;
         if (state?.quality !== 'good' || Boolean(state.relative) !== this.inFlightFrame ||
             (!state.geographic && this.tracksNose && this.motionHeading === null)) return;
@@ -386,7 +388,7 @@ export class DisplayManager {
             Number.isFinite(east) && Number.isFinite(north) && (east !== 0 || north !== 0);
         const showRing = Number.isFinite(acceleration?.east) && Number.isFinite(acceleration?.north);
         if (showArrow || showRing) {
-            this.motionTrend = { east, north, geographic: state.geographic, speed: showArrow ? speed : 0, speedScale,
+            this.motionTrend = { east, north, geographic: state.geographic, speed: showArrow ? speed : 0,
                 acceleration: showRing ? acceleration : null };
         }
     }
@@ -420,16 +422,15 @@ export class DisplayManager {
     }
 
     drawMotionTrend(centerX, centerY) {
-        const { east, north, speed, speedScale, geographic } = this.motionTrend;
+        const { east, north, speed, geographic } = this.motionTrend;
         // GPS track is true, while the independent acceleration circle and
         // INS motion use the sensor frame regardless of the HDG setting.
         const direction = this.toScreenVector(east, north, geographic ? this.mapHeading : this.motionHeading ?? this.mapHeading);
         const angle = Math.atan2(direction.y, direction.x);
-        const intensity = Math.min(speed / speedScale, 1);
+        const intensity = Math.min(speed / FULL_SCALE_SPEED_MPS, 1);
         // Keep the head readable even near zero speed.
-        const maxTip = Math.max(0, this.compassRadius - 3);
-        const minTip = Math.min(10, maxTip);
-        const tip = minTip + (maxTip - minTip) * intensity;
+        const minTip = Math.min(10, this.maxArrowLength / FULL_SCALE_SPEED_MPS);
+        const tip = Math.max(minTip, this.maxArrowLength * intensity);
         const head = Math.min(tip * 0.7, 7 + 4 * intensity);
         const shaft = Math.max(1.5, head * 0.22);
         const ctx = this.ctx;

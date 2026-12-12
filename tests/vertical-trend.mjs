@@ -270,6 +270,38 @@ test('a small uncalibrated offset does not create climb from constant heights', 
     assert.ok(Math.abs(s.speed) < 0.001);
 });
 
+for (const [mode, withPressure] of [['ins', false], ['ins', true], ['hybrid', false], ['hybrid', true]]) {
+    test(`${mode} ignores a short vertical leg movement ${withPressure ? 'with' : 'without'} steady pressure`, () => {
+        const f = fixture(withPressure);
+        f.trend.setMode(mode);
+        f.trend.startCalibration(0, { ins: mode === 'ins' });
+        assert.equal(f.trend.startPressure(), withPressure);
+        const level = () => 0;
+        const initial = f.run(8500, 0, level);
+        assert.equal(initial.calibration, 'calibrated');
+        if (withPressure) assert.match(initial.source, /baro/);
+
+        // Check every sample through the movement and the next pressure window.
+        for (let ms = 0; ms < 3000; ms += 20) {
+            const up = ms < 800 ? 1.5 * Math.sin(2 * Math.PI * ms / 800) : 0;
+            const state = f.run(20, up, level);
+            assert.ok(state.observed && !state.active && Math.abs(state.speed) < 0.03,
+                `unexpected vertical speed ${state.speed} m/s at ${ms + 20} ms`);
+        }
+    });
+}
+
+test('INS includes the first second of sustained descent when it confirms motion without pressure', () => {
+    const f = fixture(false);
+    f.trend.setMode('ins');
+    f.trend.startCalibration(0, { ins: true });
+    assert.equal(f.run(1200).calibration, 'calibrated');
+    assert.equal(f.run(800, -0.5).active, false);
+    const descent = f.run(500, -0.5);
+    assert.equal(descent.source, 'IMU');
+    assert.ok(descent.observed && descent.active && Math.abs(descent.speed + 0.65) < 0.1);
+});
+
 test('loss of pressure during a steady INS descent never substitutes an unobserved zero', () => {
     const f = fixture();
     f.trend.setMode('ins');

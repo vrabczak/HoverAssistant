@@ -48,12 +48,14 @@ export class VerticalTrend {
                 this.correctHeight(this.pendingHeight, this.gps.refit());
             }
         } });
+        this.inertial.setHybrid(mode === 'hybrid');
         this.pressureRun = null;
         this.reset();
     }
 
     setMode(mode) {
         if (mode === this.mode) return;
+        this.inertial.setHybrid(mode === 'hybrid');
         this.clearMotionHistory();
         // INS measures the tablet. Never fit a slope across a change of
         // reference, or let a delayed location sample enter INS.
@@ -274,6 +276,12 @@ export class VerticalTrend {
         // sample (or a single jump) cannot establish a vertical trend.
         const samples = this.pressureSamples;
         if (samples.length < 3 || time - samples[0].time < 1500) return;
+        if (this.mode === 'hybrid' && this.pressureEstimate?.confirmed) {
+            const a = samples.at(-3), b = samples.at(-2), c = samples.at(-1);
+            const before = (b.height - a.height) * 1000 / (b.time - a.time);
+            const after = (c.height - b.height) * 1000 / (c.time - b.time);
+            this.inertial.confirmVertical((after - before) * 2000 / (c.time - a.time), time);
+        }
         // Remove the displacement due to acceleration before fitting a line.
         // Its slope then represents speed at the start of the window. Restore
         // the accumulated impulse exactly once to get the rate at capture.

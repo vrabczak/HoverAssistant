@@ -159,13 +159,101 @@ test('a delayed fix in the middle of a block counts each acceleration interval o
     assert.deepEqual(filter.getState(2000), state);
 });
 
-test('a GPS correction blends with inertial prediction and suppresses implausible or uncertain directions', () => {
+test('Hybrid updates GPS immediately and replays fixes covered by confirmed or cancelled motion', () => {
+    for (const acceleration of [1, 0]) {
+        const live = new HorizontalVelocity(), reference = new HorizontalVelocity();
+        for (const filter of [live, reference]) filter.correct(0, 0, 0);
+        const fixes = [220, 260, 850].map(t => [t, acceleration * t / 1000 + 0.08, -0.05]);
+        for (const fix of fixes) live.correct(...fix);
+        assert.ok(live.getState(850).east > 0, 'fresh fixes remain usable during the hold');
+        live.correct(850, 100, 100);
+        live.correct(150, 100, 100);
+        for (let timestamp = 140; timestamp <= 1120; timestamp += 140) {
+            const block = { timestamp, ms: 140, east: acceleration, north: 0, noise: 0.03 };
+            live.addAcceleration(block);
+            reference.addAcceleration(block);
+        }
+        for (const fix of fixes) reference.correct(...fix);
+        assert.deepEqual(live.getState(1120), reference.getState(1120));
+        assert.deepEqual(live.anchor, reference.anchor, 'bias and covariance include every interval once');
+        assert.equal(live.getState(3851), null, 'release does not refresh the GPS timestamp');
+    }
+});
+
+test('held acceleration can explain a provisional GPS outlier but cannot survive a reset', () => {
+    const filter = new HorizontalVelocity();
+    filter.correct(0, 0, 0);
+    filter.correct(650, 2.6, 0);
+    assert.equal(filter.getState(650), null);
+    for (let timestamp = 100; timestamp <= 800; timestamp += 100) {
+        filter.addAcceleration({ timestamp, ms: 100, east: 4, north: 0, noise: 0 });
+    }
+    near(filter.getState(800).east, 3.2);
+    filter.correct(950, 3.8, 0);
+    filter.reset();
+    filter.addAcceleration({ timestamp: 1100, ms: 100, east: 0, north: 0, noise: 0 });
+    assert.equal(filter.getState(1100), null);
+});
+
+test('repeated GPS vectors including zero lose weight without decaying steady speed', () => {
+    for (const initial of [0, 1.2]) {
+        const filter = new HorizontalVelocity();
+        filter.correct(0, initial, 0);
+        for (let timestamp = 100; timestamp <= 6000; timestamp += 100) {
+            const confirmed = timestamp > 4000;
+            filter.addAcceleration({ timestamp, ms: 100, east: confirmed ? 0.6 : 0, north: 0, noise: 0, confirmed });
+            if (timestamp % 1000 === 0) filter.correct(timestamp, initial, 0);
+            const { east } = filter.getState(timestamp);
+            if (!confirmed) near(east, initial);
+            else near(east, initial + 0.6 * (timestamp - 4000) / 1000, 0.15);
+        }
+        // A new reading takes precedence at capture. Replay only the last
+        // 50 ms, even if the new reading is zero.
+        const changed = initial ? 0 : 1.2;
+        filter.addAcceleration({ timestamp: 6100, ms: 100, east: 0.6, north: 0, noise: 0, confirmed: true });
+        filter.correct(6050, changed, 0);
+        near(filter.getState(6050).east, changed);
+        near(filter.getState(6100).east, changed + 0.03, 0.004);
+        assert.equal(filter.getState(9051), null);
+    }
+});
+
+test('successive unchanged GPS fixes have less influence on an identical confirmed impulse', () => {
+    let previous = 0;
+    for (const age of [1000, 2000, 3000]) {
+        const filter = new HorizontalVelocity();
+        filter.correct(0, 0, 0);
+        for (let timestamp = 100; timestamp <= age; timestamp += 100) {
+            const confirmed = timestamp > age - 1000;
+            filter.addAcceleration({ timestamp, ms: 100, east: confirmed ? 0.6 : 0, north: 0, noise: 0, confirmed });
+            if (timestamp % 1000 === 0) filter.correct(timestamp, 0, 0);
+        }
+        const speed = filter.getState(age).speed;
+        assert.ok(speed > previous && speed < 0.6);
+        previous = speed;
+    }
+});
+
+test('a stream of duplicate fixes never trains an opposing bias after confirmed acceleration', () => {
+    const filter = new HorizontalVelocity();
+    filter.correct(0, 0, 0);
+    for (let timestamp = 100; timestamp <= 15000; timestamp += 100) {
+        const confirmed = timestamp > 5000 && timestamp <= 7000;
+        filter.addAcceleration({ timestamp, ms: 100, east: confirmed ? 0.8 : 0, north: 0, noise: 0, confirmed });
+        if (timestamp % 1000 === 0) filter.correct(timestamp, 0, 0);
+        if (timestamp >= 7000) near(filter.getState(timestamp).east, 1.6, 0.01);
+    }
+    filter.correct(15100, 1.35, 0);
+    near(filter.getState(15100).east, 1.35);
+});
+
+test('a changed GPS velocity resets the estimate and suppresses implausible or uncertain directions', () => {
     const filter = new HorizontalVelocity();
     filter.correct(0, 0.1, 0);
     assert.equal(filter.getState(0).active, false);
     filter.correct(1000, 1, 0);
     const state = filter.getState(1000);
-    assert.ok(state.active && state.east > 0.1 && state.east < 1);
+    assert.ok(state.active && state.east === 1);
     filter.correct(2000, -20, 10);
     assert.equal(filter.getState(2000), null);
     filter.correct(2500, 1, 0);

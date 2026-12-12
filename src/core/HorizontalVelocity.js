@@ -160,6 +160,8 @@ export class GPSVelocityTracker {
 
 // Model parameters, not measured accuracies. The web API has no speed accuracy.
 const GPS_VARIANCE = 0.25 ** 2;            // (m/s)² per axis
+const GPS_CHANGE = 0.05;                  // m/s, ignore small fluctuations around the last distinct vector
+const REPEAT_DECAY_MS = 650;
 const VELOCITY_NOISE = 0.18 ** 2;          // velocity variance growth per second
 const BIAS_NOISE = 0.035 ** 2;             // acceleration bias variance growth per second
 
@@ -176,12 +178,23 @@ export class HorizontalVelocity {
         this.anchor = null;
         this.blocks = [];
         this.outlier = null;
+        this.replay = null;
     }
 
-    addAcceleration({ timestamp, ms, east, north, noise }) {
+    addAcceleration({ timestamp, ms, east, north, noise, confirmed }) {
         if (![timestamp, ms, east, north, noise].every(Number.isFinite) || ms <= 0 ||
             timestamp <= (this.blocks.at(-1)?.timestamp ?? -Infinity)) return;
-        this.blocks.push({ timestamp, start: timestamp - ms, east, north, noise });
+        this.blocks.push({ timestamp, start: timestamp - ms, east, north, noise, confirmed });
+        const replay = this.replay;
+        if (replay && timestamp >= replay.fixes[0].time) {
+            // Restore the last complete posterior before replaying each fix.
+            // predict() splits this block at capture time. Later fixes that
+            // still lack IMU coverage remain provisional.
+            this.anchor = replay.anchor;
+            this.outlier = replay.outlier;
+            this.replay = null;
+            for (const fix of replay.fixes) this.correct(fix.time, fix.east, fix.north);
+        }
         while (this.blocks[0].timestamp < timestamp - MAX_VELOCITY_AGE_MS) this.blocks.shift();
     }
 
@@ -192,6 +205,7 @@ export class HorizontalVelocity {
             const end = Math.min(time, block.timestamp);
             if (end <= start) continue;
             const dt = (end - start) / 1000;
+            if (block.confirmed) state.maneuver = true;
             state.east += (block.east - state.biasEast) * dt;
             state.north += (block.north - state.biasNorth) * dt;
             // F = [[1, -dt], [0, 1]]. Unobserved intervals have no known impulse.
@@ -208,16 +222,46 @@ export class HorizontalVelocity {
     correct(time, east, north) {
         if (![time, east, north].every(Number.isFinite) ||
             time <= (this.outlier ?? this.anchor)?.time) return;
+        // Keep GPS responsive while the motion filter checks a short impulse.
+        // Both the anchor and outlier are replaced, never mutated in place.
+        if (this.replay && time - this.replay.fixes[0].time > MAX_VELOCITY_AGE_MS) this.replay = null;
+        if (!this.replay && this.anchor && time > (this.blocks.at(-1)?.timestamp ?? -Infinity)) {
+            this.replay = { anchor: this.anchor, outlier: this.outlier, fixes: [] };
+        }
+        this.replay?.fixes.push({ time, east, north });
+        const measurement = { time, east, north };
         if (this.anchor && time - this.anchor.time <= MAX_VELOCITY_AGE_MS) {
             const p = this.predict(time);
             const de = east - p.east, dn = north - p.north;
+            // Freshness and a *change* of velocity are separate clocks. A
+            // repeated zero, just like any other repeat, is not a stop signal.
+            const last = p.reference;
+            const change = Math.hypot(east - last.east, north - last.north);
+            const changed = change >= GPS_CHANGE ||
+                ((east === 0 && north === 0) !== (last.east === 0 && last.north === 0));
+            // Only confirmed acceleration can override repeated GPS. In a
+            // steady stream keep learning bias without fading the speed.
+            const error = Math.hypot(de, dn);
+            const maneuver = !changed && p.maneuver && error >= GPS_CHANGE;
+            const weight = maneuver ? Math.exp(-(time - last.time) / REPEAT_DECAY_MS) : 1;
             const variance = p.vv + GPS_VARIANCE;
-            if (Math.hypot(de, dn) <= 4 * Math.sqrt(variance)) {
-                const kv = p.vv / variance, kb = p.vb / variance;
+            // A lagging reading can still be consistent with the last GPS
+            // vector even when it disagrees with a confirmed IMU prediction.
+            if (error <= 4 * Math.sqrt(variance) || (p.maneuver && change <= 4 * Math.sqrt(variance))) {
+                // A distinct, plausible GPS vector sets the speed at capture.
+                // Only subsequent IMU intervals move it to the display time.
+                const kv = changed ? 1 : weight * p.vv / variance;
+                // A step from a lagging provider is not evidence of sensor bias.
+                const kb = maneuver || (changed && error > 0.15) ? 0 : p.vb / variance;
+                // Joseph covariance update for the adjusted gains. The usual
+                // short form assumes the unmodified Kalman gain.
                 this.anchor = {
-                    time, east: p.east + kv * de, north: p.north + kv * dn,
+                    time, east: changed ? east : p.east + kv * de, north: changed ? north : p.north + kv * dn,
+                    reference: changed ? measurement : last, maneuver,
                     biasEast: p.biasEast + kb * de, biasNorth: p.biasNorth + kb * dn,
-                    vv: (1 - kv) * p.vv, vb: (1 - kv) * p.vb, bb: p.bb - kb * p.vb
+                    vv: (1 - kv) ** 2 * p.vv + kv ** 2 * GPS_VARIANCE,
+                    vb: (1 - kv) * p.vb + kb * (kv * variance - p.vv),
+                    bb: p.bb - 2 * kb * p.vb + kb ** 2 * variance
                 };
                 this.outlier = null;
                 return;
@@ -230,7 +274,8 @@ export class HorizontalVelocity {
                 return;
             }
         }
-        this.anchor = { time, east, north, biasEast: 0, biasNorth: 0, vv: GPS_VARIANCE, vb: 0, bb: 0.15 ** 2 };
+        this.anchor = { ...measurement, reference: measurement, biasEast: 0, biasNorth: 0,
+            vv: GPS_VARIANCE, vb: 0, bb: 0.15 ** 2 };
         this.outlier = null;
     }
 

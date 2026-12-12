@@ -79,7 +79,7 @@ test('aircraft stays centered; the marked home moves opposite the aircraft, with
             calls.length = 0;
             display.draw();
             assert.deepEqual(calls.find(([fn]) => fn === 'translate'), ['translate', 200, 200]);
-            assert.equal(calls.filter(([fn]) => fn === 'arc').length, 6); // five fixed rings plus acceleration
+            assert.equal(calls.filter(([fn]) => fn === 'arc').length, 4); // two speed rings, compass and acceleration
             assert.deepEqual(homeCenter(calls, display.compassRadius), [houseX, houseY]);
             const [, ringX, ringY] = calls.filter(([fn]) => fn === 'arc').at(-1);
             near((ringX - 200) / (glyphRange(display.compassRadius) / 2), gx);
@@ -91,21 +91,33 @@ test('aircraft stays centered; the marked home moves opposite the aircraft, with
     }
 });
 
-test('arrow follows velocity independently of position, increases in length and saturates at 10 m/s', () => {
+test('rings labelled 1 and 2 mark the arrow length in m/s, with full scale at 3 m/s', () => {
     const { display, calls } = createScene();
     display.updatePosition({ latitude: 0, longitude: 0 }, { latitude: 0, longitude: 0.00001 });
-    const lengths = [0.2, 1, 5, 10, 15].map(speed => {
+    const fullScale = display.compassRadius - 3;
+    for (const speed of [0, 0.5, 1, 1.5, 2, 3, 5]) {
         display.setMotionTrend(trend(0, speed));
         calls.length = 0;
         display.draw();
+        const rings = calls.filter(([fn]) => fn === 'arc');
+        assert.equal(rings.length, 3);
+        const labels = calls.filter(([fn, label]) => fn === 'fillText' && /^\d/.test(label));
+        assert.deepEqual(labels.map(([, label]) => label), ['1', '2']);
+        for (const [i, [, label, x, y]] of labels.entries()) {
+            const [, cx, cy, radius] = rings[i];
+            near(radius, fullScale * Number(label) / 3);
+            near(Math.hypot(x - cx, y - cy), radius);
+        }
         const rotation = calls.findIndex(([fn]) => fn === 'rotate');
+        if (speed === 0) {
+            assert.equal(rotation, -1);
+            continue;
+        }
         near(calls[rotation][1], -Math.PI / 2 - declination);
         const path = calls.slice(rotation, calls.findIndex(([fn], i) => i > rotation && fn === 'closePath'));
-        return Math.max(...path.filter(([fn]) => fn === 'lineTo').map(([, x]) => x));
-    });
-    assert.ok(lengths[0] > 0 && lengths[0] < lengths[1] && lengths[1] < lengths[2] && lengths[2] < lengths[3]);
-    assert.equal(lengths[3], lengths[4]);
-    near(lengths[3], display.compassRadius - 3);
+        const tip = Math.max(...path.filter(([fn]) => fn === 'lineTo').map(([, x]) => x));
+        near(tip, fullScale * Math.min(speed / 3, 1));
+    }
 });
 
 test('the arrow stays centered before a mark and while home is off scale', () => {
@@ -181,14 +193,16 @@ test('airborne compass keeps the nose up, omits GPS, and distinguishes relative 
             const [, rx, ry] = calls.filter(([fn]) => fn === 'arc').at(-1);
             near(rx, 200 - glyphRange(display.compassRadius) / 2);
             near(ry, 200);
-            assert.equal(calls.filter(([fn]) => fn === 'arc').length, 6);
+            assert.equal(calls.filter(([fn]) => fn === 'arc').length, 4);
+            assert.deepEqual(calls.filter(([fn]) => fn === 'fillText').map(([, label]) => label),
+                ['1', '2', 'F', 'R', 'A', 'L']);
             assert.ok(calls.some(([fn, c]) => fn === 'fill' && c === (light ? '#884600' : '#ffb84d')));
             assert.ok(calls.some(([fn, c]) => fn === 'stroke' && c === (light ? '#87276e' : '#f8a5e6')));
             display.setInFlightFrame(true, null);
             calls.length = 0;
             display.draw();
             assert.ok(!calls.some(([fn]) => fn === 'rotate'));
-            assert.equal(calls.filter(([fn]) => fn === 'arc').length, 5);
+            assert.equal(calls.filter(([fn]) => fn === 'arc').length, 3);
             display.setInFlightFrame(false);
             assert.equal(heading.textContent, '217°');
             display.setMotionTrend(motion);
